@@ -178,13 +178,19 @@ export function defaultSnapshot(name?: string): NormalizedSnapshot {
 }
 
 /**
- * Whether two snapshots are the same edit. Liquify strokes compare by
- * identity first (they are immutable and shared between snapshots); the rest
- * is small enough to compare as JSON.
+ * Whether field `k` of two snapshots holds the same edit. Liquify strokes
+ * compare by identity first (they are immutable and shared between
+ * snapshots); every other field is small enough to compare as JSON.
  */
+export function sameSnapshotField(k: keyof Snapshot, a: Snapshot, b: Snapshot): boolean {
+  if (k === "liquify") return sameLiquify(a.liquify ?? [], b.liquify ?? []);
+  return JSON.stringify(a[k]) === JSON.stringify(b[k]);
+}
+
+/** Whether two snapshots are the same edit, field by field (sameSnapshotField). */
 export function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
-  return sameLiquify(a.liquify ?? [], b.liquify ?? [])
-    && JSON.stringify({ ...a, liquify: undefined }) === JSON.stringify({ ...b, liquify: undefined });
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)] as (keyof Snapshot)[]);
+  return [...keys].every(k => sameSnapshotField(k, a, b));
 }
 
 /**

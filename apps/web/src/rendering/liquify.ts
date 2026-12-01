@@ -297,16 +297,15 @@ export class LiquifyBuilder {
     // wrong: start from the longest checkpoint the head begins with.
     const cp = this.bestCheckpoint(strokes, headLen);
     const cpLen = cp?.strokes.length ?? 0;
-    let rebased = false;
-    if (keep < this.applied.length || cpLen > keep) {
+    let rebased = keep < this.applied.length || cpLen > keep;
+    if (rebased) {
       if (cp) base.data.set(cp.data); else base.data.fill(0);
       this.applied = strokes.slice(0, cpLen);
-      rebased = true;
     }
+    if (this.applied.length < headLen) rebased = true;
     for (let i = this.applied.length; i < headLen; i++) {
       base.apply(strokes[i]!);
       this.push(strokes[i]!);
-      rebased = true;
     }
 
     const tl = rebased ? null : this.tail;

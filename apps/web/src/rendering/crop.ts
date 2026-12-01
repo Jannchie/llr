@@ -175,8 +175,6 @@ export function imageNormToTexcoord(ix: number, iy: number, c: CropState): [numb
   return [su, 1 - sv];
 }
 
-/** Source-space normalized (y-down) → image-space normalized. Inverse of the
- *  orientation/flip half of `imageNormToTexcoord`. */
 /** Oriented image-norm (the view's space, before perspective) -> source-norm
  * (y down, the decode's own orientation); sourceNormToImageNorm's inverse. */
 export function imageNormToSourceNorm(ix: number, iy: number, c: CropState): [number, number] {
@@ -184,6 +182,8 @@ export function imageNormToSourceNorm(ix: number, iy: number, c: CropState): [nu
   return [su, 1 - t];
 }
 
+/** Source-space normalized (y-down) → image-space normalized. Inverse of the
+ *  orientation/flip half of `imageNormToTexcoord`. */
 export function sourceNormToImageNorm(su: number, sv: number, c: CropState): [number, number] {
   let ix: number, iy: number;
   switch (c.orientation) {
