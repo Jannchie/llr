@@ -93,7 +93,6 @@ export function useLiquifyEditor(opts: {
     if (!drawing) return;
     drawing = false;
     window.clearInterval(holdTimer);
-    points = [];
     opts.onDragEnd();
   }
 

@@ -7,7 +7,7 @@ import { DEFAULT_ASPECT } from "./composables/useCropEditor";
 import { cloneCrop, defaultCrop, type CropState } from "./rendering/crop";
 import { defaultToneCurve, normalizeToneCurve, type ToneCurve } from "./rendering/curve";
 import { cloneErase, type EraseStroke } from "./rendering/erase";
-import { cloneLiquify, type LiquifyStroke } from "./rendering/liquify";
+import { normalizeLiquify, type LiquifyStroke } from "./rendering/liquify";
 import { cloneMasks, defaultAdjust, type MaskGroup } from "./rendering/masks";
 import { cloneRelight, defaultRelight, type RelightState } from "./rendering/relight";
 
@@ -214,7 +214,8 @@ export function normalizeSnapshot(stored: Snapshot): NormalizedSnapshot {
     sonyCameraMatch: stored.sonyCameraMatch ?? false,
     masks: cloneMasks(stored.masks ?? []).map(g => ({ ...g, adjust: { ...defaultAdjust(), ...g.adjust } })),
     erase: cloneErase(stored.erase ?? []),
-    liquify: cloneLiquify(stored.liquify ?? []),
+    // Immutable: the same stroke objects in a fresh array (rendering/liquify.ts).
+    liquify: normalizeLiquify(stored.liquify ?? []),
     relight: cloneRelight(stored.relight),
     bypass: [...(stored.bypass ?? [])],
   };

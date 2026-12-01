@@ -49,7 +49,7 @@ import {
 import { useMaskEditor } from "./composables/useMaskEditor";
 import { useEraseEditor } from "./composables/useEraseEditor";
 import { useLiquifyEditor } from "./composables/useLiquifyEditor";
-import { LIQUIFY_MAX_POINTS, LIQUIFY_MAX_STROKES, LIQUIFY_MODES, sameLiquify, type LiquifyMode, type LiquifyStroke } from "./rendering/liquify";
+import { LIQUIFY_MAX_STROKES, LIQUIFY_MODES, makeLiquifyStroke, sameLiquify, type LiquifyMode, type LiquifyStroke } from "./rendering/liquify";
 import { useRelightEditor, useFocusPicker } from "./composables/useRelightEditor";
 import { useWorkerAnalysis } from "./composables/useWorkerAnalysis";
 import { useModelStatus } from "./composables/useModelStatus";
@@ -717,7 +717,8 @@ const liquify = reactive<LiquifyStroke[]>([]);
 const liquifyLive = shallowRef<LiquifyStroke | null>(null);
 const liquifyMode = ref<LiquifyMode>(
   LIQUIFY_MODES.find(m => m === localStorage.getItem("llr.liquifyMode")) ?? "push");
-const liquifyBrush = ref(Number(localStorage.getItem("llr.liquifyBrush")) || 80);
+const LIQUIFY_BRUSH_DEFAULT = 80, LIQUIFY_BRUSH_MIN = 8, LIQUIFY_BRUSH_MAX = 400;
+const liquifyBrush = ref(Number(localStorage.getItem("llr.liquifyBrush")) || LIQUIFY_BRUSH_DEFAULT);
 // Strength per tool: a push at full strength keeps the content under the
 // cursor, which is what a push should do by default; the dab tools work by
 // holding, so theirs is a rate.
@@ -732,10 +733,9 @@ const liquifyStrength = computed({
 });
 watch(liquifyStrengths, v => localStorage.setItem("llr.liquifyStrengths", JSON.stringify(v)), { deep: true });
 // [ and ] step the brush by about a seventh, as in Photoshop.
-const LIQUIFY_BRUSH_MIN = 8, LIQUIFY_BRUSH_MAX = 400;
 function stepLiquifyBrush(dir: 1 | -1): void {
   const next = Math.round(liquifyBrush.value * (dir > 0 ? 1.15 : 1 / 1.15));
-  liquifyBrush.value = Math.min(LIQUIFY_BRUSH_MAX, Math.max(LIQUIFY_BRUSH_MIN, next === liquifyBrush.value ? next + dir : next));
+  liquifyBrush.value = clamp(next === liquifyBrush.value ? next + dir : next, LIQUIFY_BRUSH_MIN, LIQUIFY_BRUSH_MAX);
 }
 watch(liquifyMode, v => localStorage.setItem("llr.liquifyMode", v));
 watch(liquifyBrush, v => localStorage.setItem("llr.liquifyBrush", String(v)));
@@ -888,10 +888,7 @@ const {
   holds: () => liquifyMode.value !== "push",
   onLive: (points, radius) => {
     if (liquify.length >= LIQUIFY_MAX_STROKES) return;
-    liquifyLive.value = markRaw({
-      mode: liquifyMode.value, points: points.slice(0, LIQUIFY_MAX_POINTS),
-      radius: Math.min(radius, 0.5), strength: liquifyStrength.value / 100,
-    });
+    liquifyLive.value = markRaw(makeLiquifyStroke(liquifyMode.value, points, radius, liquifyStrength.value / 100));
   },
   onDragEnd: () => {
     const s = liquifyLive.value;
@@ -1075,6 +1072,10 @@ const {
   apply: (s) => applySnapshot(s),
   suspended: () => isRestoring,
   onCommitted: () => { schedulePersist(); schedulePreview(); },
+  // Liquify strokes by identity: serialising thousands of points twice per
+  // commit is what this would otherwise cost.
+  equal: (a, b) => sameLiquify(a.liquify ?? [], b.liquify ?? [])
+    && JSON.stringify({ ...a, liquify: undefined }) === JSON.stringify({ ...b, liquify: undefined }),
 });
 
 function captureSnapshot(): NormalizedSnapshot {
@@ -1709,7 +1710,7 @@ async function loadSource(id: string, opts: { resetView?: boolean; cause?: Decod
     // uploadImage emptied the mask layers: hand over what belongs to this frame.
     brushDrawn = null;
     if (aiMasks && aiMasks.key !== frameKey()) { aiMasks = null; aiReady.value = false; }
-    if (aiMasks) webglRenderer.uploadMaskLayer(AUX_LAYER.ai, aiMasks);
+    if (aiMasks) webglRenderer.uploadAuxLayer(AUX_LAYER.ai, aiMasks);
     void ensureAiMasks();
     bakeCurveLUT();
     webglRenderer.uploadProfileCurveLUT(profileCurveLUT);
@@ -2654,7 +2655,7 @@ const { notice: aiAnalysisNotice, ensure: ensureAiMasks } = useWorkerAnalysis<Ai
   apply: (key, res) => {
     aiMasks = { key, ...res };
     aiReady.value = true;
-    webglRenderer?.uploadMaskLayer(AUX_LAYER.ai, res);
+    webglRenderer?.uploadAuxLayer(AUX_LAYER.ai, res);
     scheduleWebGLDraw();
   },
 });
@@ -2671,7 +2672,7 @@ function syncBrushLayer(p: Partial<EditParams> & { maskBrushes?: BrushStroke[][]
   const d = brushDrawn;
   if (d && d.w === dims[0] && d.h === dims[1] && sameBrushes(d.brushes, brushes)) return;
   brushDrawn = { w: dims[0], h: dims[1], brushes: brushes.map(s => s.slice()) };
-  webglRenderer.uploadMaskLayer(AUX_LAYER.brush, brushes.length
+  webglRenderer.uploadAuxLayer(AUX_LAYER.brush, brushes.length
     ? { data: rasterBrushes(brushes, dims[0], dims[1]), w: dims[0], h: dims[1] } : null);
 }
 
@@ -3679,9 +3680,9 @@ function buildPlan(
       const p = params as Partial<EditParams> & { maskBrushes?: BrushStroke[][]; maskUsesAi?: boolean };
       const dims = r.auxDims();
       if (dims && p.maskBrushes?.length) {
-        r.uploadMaskLayer(AUX_LAYER.brush, { data: rasterBrushes(p.maskBrushes, dims[0], dims[1]), w: dims[0], h: dims[1] });
+        r.uploadAuxLayer(AUX_LAYER.brush, { data: rasterBrushes(p.maskBrushes, dims[0], dims[1]), w: dims[0], h: dims[1] });
       }
-      if (p.maskUsesAi && extra.ai) r.uploadMaskLayer(AUX_LAYER.ai, extra.ai);
+      if (p.maskUsesAi && extra.ai) r.uploadAuxLayer(AUX_LAYER.ai, extra.ai);
     },
     relightGeometry: snapshotNeedsGeometry({ ...settings, recipe: effectiveRecipe(settings.recipe, off), masks: off.has("masks") ? [] : settings.masks }) ? extra.relightGeometry : null,
     // Absent means as shot, same as everywhere else — the full-res decode then
@@ -4801,7 +4802,7 @@ const vWheelAdjust = {
           <button v-for="m in LIQUIFY_MODES" :key="m" type="button"
             :class="['curve-tab', { active: liquifyMode === m }]" @click="liquifyMode = m">{{ t(`liquify.${m}`) }}</button>
         </div>
-        <SliderRow v-model="liquifyBrush" :label="t('liquify.size')" :min="LIQUIFY_BRUSH_MIN" :max="LIQUIFY_BRUSH_MAX" :reset-value="80" />
+        <SliderRow v-model="liquifyBrush" :label="t('liquify.size')" :min="LIQUIFY_BRUSH_MIN" :max="LIQUIFY_BRUSH_MAX" :reset-value="LIQUIFY_BRUSH_DEFAULT" />
         <SliderRow v-model="liquifyStrength" :label="t('liquify.strength')" :min="1" :max="100" :reset-value="LIQUIFY_STRENGTH_DEFAULT[liquifyMode]" />
         <div class="erase-draft">
           <span class="erase-draft-count">{{ t('liquify.count', { n: liquify.length }) }}</span>

@@ -54,6 +54,45 @@ export const LIQUIFY_HALF_RADIUS = Math.sqrt(1 - Math.SQRT1_2);
 export const cloneLiquify = (strokes: readonly LiquifyStroke[]): LiquifyStroke[] =>
   strokes.map(s => ({ mode: s.mode, radius: s.radius, strength: s.strength, points: s.points.map(([u, v]) => [u, v] as [number, number]) }));
 
+const MAX_RADIUS = 0.5;
+// 1e-5 of the long edge is under a tenth of a pixel on any sensor, and halves
+// what a stroke costs in the stored edit.
+const q = (x: number): number => Math.round(x * 1e5) / 1e5;
+
+/** A stroke within every limit: what the brush lays and what a stored edit
+ * is read back as. Points are rounded, so the live stroke and the one stored
+ * are the same numbers. */
+export function makeLiquifyStroke(mode: LiquifyMode, points: readonly (readonly [number, number])[], radius: number, strength: number): LiquifyStroke {
+  return {
+    mode,
+    points: points.slice(0, LIQUIFY_MAX_POINTS).map(([u, v]) => [q(u), q(v)] as [number, number]),
+    radius: Math.min(Math.max(radius, 1e-4), MAX_RADIUS),
+    strength: Math.min(Math.max(strength, 0), 1),
+  };
+}
+
+const withinLimits = (s: LiquifyStroke): boolean =>
+  LIQUIFY_MODES.includes(s.mode) && Array.isArray(s.points) && s.points.length > 0 && s.points.length <= LIQUIFY_MAX_POINTS
+  && s.points.every(p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+  && s.radius > 0 && s.radius <= MAX_RADIUS && s.strength >= 0 && s.strength <= 1;
+
+/**
+ * A stored stroke list, read back. Strokes are immutable, so a valid one is
+ * passed through as the same object — undo and the history hover then hand
+ * the renderer strokes it already knows by identity; anything out of bounds
+ * is rebuilt within them, and anything unreadable dropped.
+ */
+export function normalizeLiquify(stored: readonly LiquifyStroke[]): LiquifyStroke[] {
+  return stored.slice(0, LIQUIFY_MAX_STROKES).flatMap(s => {
+    if (!s || typeof s !== "object") return [];
+    if (withinLimits(s)) return [s];
+    if (!LIQUIFY_MODES.includes(s.mode) || !Array.isArray(s.points)) return [];
+    const pts = s.points.filter(p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+    return pts.length && Number.isFinite(s.radius) && Number.isFinite(s.strength)
+      ? [makeLiquifyStroke(s.mode, pts, s.radius, s.strength)] : [];
+  });
+}
+
 /** Whether two stroke lists hold the same strokes. */
 export const sameLiquify = (a: readonly LiquifyStroke[], b: readonly LiquifyStroke[]): boolean =>
   a.length === b.length && a.every((s, i) => sameStroke(s, b[i]!));
@@ -186,28 +225,35 @@ export class LiquifyField {
   }
 }
 
+// Checkpoints: one after each of the last few strokes, so undoing one replays
+// at most the stroke before it, and a sparse one every CHECKPOINT_EVERY
+// strokes, so an old history step is never far from one. ~1.4 MB each.
+const RECENT_KEPT = 4;
 const CHECKPOINT_EVERY = 8;
-const CHECKPOINTS_KEPT = 8;
+const SPARSE_KEPT = 8;
+
+type Checkpoint = { strokes: readonly LiquifyStroke[]; data: Float32Array; sparse: boolean };
 
 /**
  * The field for a list of strokes on one frame shape, rebuilt incrementally.
- * Strokes compare by identity, then content (undo and a restored history hand
- * back clones), and:
+ * Strokes compare by identity, then content (a stored edit read back hands
+ * over new objects), and:
  *
  *   - the stroke under the pointer growing by a point applies that segment;
  *   - a new stroke starting adopts the finished one's field as the base
  *     instead of applying it a second time;
- *   - a stroke list cut short (undo, a history jump) rewinds to the nearest
- *     checkpoint — one every CHECKPOINT_EVERY strokes, the newest few kept —
- *     and replays only what lies past it.
+ *   - any other list starts from the longest checkpoint whose strokes it
+ *     begins with, so an undo, a history jump, or hovering an old step and
+ *     coming back replays only the strokes past one.
  *
  * `rev` moves only when the field's data did, so a caller uploads on change.
+ * The list must not be empty: no strokes is no field.
  */
 export class LiquifyBuilder {
   private readonly base: LiquifyField;          // every applied stroke
   private readonly field: LiquifyField;         // base + the tail stroke
   private applied: LiquifyStroke[] = [];        // the strokes in `base`
-  private checkpoints = new Map<number, Float32Array>(); // applied count -> base data
+  private checkpoints: Checkpoint[] = [];       // most recently used last
   private tail: { s: LiquifyStroke; n: number } | null = null; // in `field`, n points
   private rev = 0;
 
@@ -217,15 +263,13 @@ export class LiquifyBuilder {
     this.field = new LiquifyField(gw, gh, texW, texH);
   }
 
-  /** The field for `strokes`, and its revision; null when there is no warp. */
-  update(strokes: readonly LiquifyStroke[]): { field: LiquifyField; rev: number } | null {
-    if (!strokes.length) return null;
+  /** The field for a non-empty `strokes`, and its revision. */
+  update(strokes: readonly LiquifyStroke[]): { field: LiquifyField; rev: number } {
     const { base, field } = this;
     const headLen = strokes.length - 1, last = strokes[headLen]!;
 
-    // How much of `applied` the head keeps. An equal clone (undo, a restored
-    // history) takes the original's place, so the next frame matches it by
-    // identity instead of point by point.
+    // How much of `applied` the head keeps. An equal copy takes the
+    // original's place, so the next frame matches it by identity.
     let keep = 0;
     while (keep < this.applied.length && keep < headLen && sameStroke(this.applied[keep]!, strokes[keep]!)) {
       this.applied[keep] = strokes[keep]!;
@@ -239,21 +283,23 @@ export class LiquifyBuilder {
       base.copyFrom(field.data);
       this.push(strokes[keep]!);
       keep++;
-      this.tail = null;
     }
 
-    if (keep < this.applied.length) {
-      let at = 0;
-      for (const n of this.checkpoints.keys()) if (n <= keep && n > at) at = n;
-      if (at) base.copyFrom(this.checkpoints.get(at)!); else base.data.fill(0);
-      for (const n of [...this.checkpoints.keys()]) if (n > at) this.checkpoints.delete(n);
-      this.applied.length = at;
+    // Past a checkpoint that `applied` does not reach, or behind where it went
+    // wrong: start from the longest checkpoint the head begins with.
+    const cp = this.bestCheckpoint(strokes, headLen);
+    const cpLen = cp?.strokes.length ?? 0;
+    if (keep < this.applied.length || cpLen > keep) {
+      if (cp) base.copyFrom(cp.data); else base.data.fill(0);
+      this.applied = strokes.slice(0, cpLen);
       this.tail = null;
       this.rev++;
     }
-    for (let i = this.applied.length; i < headLen; i++) {
-      base.apply(strokes[i]!);
-      this.push(strokes[i]!);
+    if (this.applied.length < headLen) {
+      for (let i = this.applied.length; i < headLen; i++) {
+        base.apply(strokes[i]!);
+        this.push(strokes[i]!);
+      }
       this.tail = null;
       this.rev++;
     }
@@ -270,12 +316,34 @@ export class LiquifyBuilder {
     return { field, rev: this.rev };
   }
 
+  /** The longest checkpoint whose strokes the first `limit` of `strokes` begin with. */
+  private bestCheckpoint(strokes: readonly LiquifyStroke[], limit: number): Checkpoint | null {
+    let best: Checkpoint | null = null;
+    for (const c of this.checkpoints) {
+      const n = c.strokes.length;
+      if (n > limit || n <= (best?.strokes.length ?? 0)) continue;
+      if (c.strokes.every((s, i) => sameStroke(s, strokes[i]!))) best = c;
+    }
+    if (best) this.touch(best);
+    return best;
+  }
+
   private push(s: LiquifyStroke): void {
     this.applied.push(s);
     const n = this.applied.length;
-    if (n % CHECKPOINT_EVERY) return;
-    this.checkpoints.set(n, this.base.data.slice());
-    if (this.checkpoints.size > CHECKPOINTS_KEPT) this.checkpoints.delete(Math.min(...this.checkpoints.keys()));
+    // Already held (the same strokes, reached again): just mark it used.
+    const have = this.checkpoints.find(c => c.strokes.length === n && c.strokes.every((x, i) => x === this.applied[i]));
+    if (have) { this.touch(have); return; }
+    const sparse = n % CHECKPOINT_EVERY === 0;
+    this.checkpoints.push({ strokes: this.applied.slice(), data: this.base.data.slice(), sparse });
+    // Least recently used first: drop the oldest of the kind that is over.
+    const ofKind = this.checkpoints.filter(c => c.sparse === sparse);
+    if (ofKind.length > (sparse ? SPARSE_KEPT : RECENT_KEPT)) this.checkpoints.splice(this.checkpoints.indexOf(ofKind[0]!), 1);
+  }
+
+  private touch(c: Checkpoint): void {
+    const i = this.checkpoints.indexOf(c);
+    if (i >= 0 && i < this.checkpoints.length - 1) { this.checkpoints.splice(i, 1); this.checkpoints.push(c); }
   }
 }
 

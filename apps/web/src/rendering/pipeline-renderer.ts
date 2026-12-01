@@ -956,7 +956,7 @@ export class PipelineRenderer {
    * from two-channel float rows (bottom-up, texcoord order) of any size; null
    * empties it. Kept, and rewritten whenever the array is remade.
    */
-  uploadMaskLayer(layer: number, image: { data: Uint8Array | Float32Array; w: number; h: number } | null): void {
+  uploadAuxLayer(layer: number, image: { data: Uint8Array | Float32Array; w: number; h: number } | null): void {
     if (image) this.auxLayerData.set(layer, image);
     else this.auxLayerData.set(layer, { data: new Uint8Array(4), w: 1, h: 1 });
     if (this.ensureAux()) this.writeLayerData(layer);
@@ -1878,14 +1878,13 @@ export class PipelineRenderer {
     const strokes = p.liquify ?? [];
     if (!strokes.length || !this.texWidth) { this.liquifyActive = false; return; }
     this.liquify ??= new LiquifyBuilder(this.texWidth, this.texHeight);
-    const { field, rev } = this.liquify.update(strokes)!;
+    const { field, rev } = this.liquify.update(strokes);
     if (rev !== this.liquifyRev) {
       this.liquifyRev = rev;
-      this.uploadMaskLayer(AUX_LAYER.liquify, { data: field.data, w: field.w, h: field.h });
+      this.uploadAuxLayer(AUX_LAYER.liquify, { data: field.data, w: field.w, h: field.h });
     }
     this.liquifyActive = !!this.aux;
   }
-
 
   /**
    * Re-run the lens blur pre-pass if its inputs moved: the source, the
