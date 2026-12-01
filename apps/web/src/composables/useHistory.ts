@@ -10,6 +10,8 @@ export function useHistory<S>(opts: {
   onCommitted: () => void;     // persist hook, called after undo/redo applies
   maxEntries?: number;
   debounceMs?: number;
+  // Whether two snapshots are the same edit; JSON equality by default.
+  equal?: (a: S, b: S) => boolean;
 }) {
   const maxEntries = opts.maxEntries ?? 100;
   const debounceMs = opts.debounceMs ?? 300;
@@ -29,9 +31,7 @@ export function useHistory<S>(opts: {
   const canUndo = computed(() => historyIndex.value > 0 || pendingDirty.value);
   const canRedo = computed(() => historyIndex.value < history.value.length - 1);
 
-  function snapshotsEqual(a: S, b: S): boolean {
-    return JSON.stringify(a) === JSON.stringify(b);
-  }
+  const snapshotsEqual = opts.equal ?? ((a: S, b: S): boolean => JSON.stringify(a) === JSON.stringify(b));
 
   // Commit the current edit state as a new history entry, dropping any redo branch.
   function commit(label = pendingLabel): void {

@@ -43,11 +43,14 @@ import { useHistory } from "./composables/useHistory";
 import { useToneCurve } from "./composables/useToneCurve";
 import { useCropEditor } from "./composables/useCropEditor";
 import {
-  DRO_AUTO, LOOK_SCALE, defaultDenoise, defaultGrading, defaultRecipe, defaultSnapshot, normalizeSnapshot,
+  DRO_AUTO, LOOK_SCALE, defaultDenoise, defaultGrading, defaultRecipe, defaultSnapshot, normalizeSnapshot, sameSnapshot, sameSnapshotField,
   type BypassKey, type DenoiseState, type GroupTitle, type NormalizedSnapshot, type ProfileId, type Recipe, type RecipeKey, type Snapshot,
 } from "./snapshot";
 import { useMaskEditor } from "./composables/useMaskEditor";
 import { useEraseEditor } from "./composables/useEraseEditor";
+import { useLiquifyEditor } from "./composables/useLiquifyEditor";
+import { useBrushSize, type BrushSize } from "./composables/useBrushSize";
+import { LIQUIFY_MAX_STROKES, LIQUIFY_MODES, makeLiquifyStroke, type LiquifyMode, type LiquifyStroke } from "./rendering/liquify";
 import { useRelightEditor, useFocusPicker } from "./composables/useRelightEditor";
 import { useWorkerAnalysis } from "./composables/useWorkerAnalysis";
 import { useModelStatus } from "./composables/useModelStatus";
@@ -63,7 +66,7 @@ import ChatIcon, { type ChatIconName } from "./components/ChatIcon.vue";
 import { JIcon } from "@jannchie/icons-vue";
 import {
   IconArrowUp, IconArrowsLeftRight, IconAsterisk, IconAperture, IconBookmark, IconCamera, IconChevronRight,
-  IconCompare, IconContrast, IconCrop, IconDashedCircle, IconDownload, IconEraserSparkle, IconFlip, IconFlipVertical, IconGrid3x3, IconHistory,
+  IconCompare, IconContrast, IconCrop, IconHandGrab, IconDashedCircle, IconDownload, IconEraserSparkle, IconFlip, IconFlipVertical, IconGrid3x3, IconHistory,
   IconImage, IconLightbulb, IconCameraLens, IconCursorCrosshair, IconBrush, IconBandage, IconPalette, IconRedo, IconReset, IconRotate, IconRotateCcw, IconRuler, IconSettings, IconSliders, IconSparkle,
   IconStop, IconSun, IconUndo, IconX, IconBroom, IconCheck, IconClipboardPaste, IconCopy, IconFitToScreen, IconMinus, IconPlus,
   IconSortAscending, IconSortDescending, type Icon,
@@ -86,7 +89,7 @@ type SliderGroup = { title: GroupTitle; tab: EditTab; items: SliderSpec[]; needs
 // The rail shows one group at a time, picked from the icon strip along its
 // outer edge. Nine always-open panels stacked to 2400px — reaching the curve
 // meant scrolling two and a half screens past controls nobody was using.
-type EditTab = "light" | "color" | "masks" | "erase" | "relight" | "effects" | "recipes" | "detail" | "look" | "crop" | "assistant" | "history" | "settings";
+type EditTab = "light" | "color" | "masks" | "erase" | "liquify" | "relight" | "effects" | "recipes" | "detail" | "look" | "crop" | "assistant" | "history" | "settings";
 
 const groups: SliderGroup[] = [
   { title: "tone", tab: "light", items: [
@@ -619,8 +622,8 @@ function resetMasks(): void { masks.splice(0); selectedMask.value = null; }
 // (rendering/erase.ts); a change re-requests the decode, like denoise. The
 // brush size and the stroke overlay are view state.
 const erase = reactive<EraseStroke[]>([]);
-const eraseBrush = ref(Number(localStorage.getItem("llr.eraseBrush")) || 24);
-watch(eraseBrush, v => localStorage.setItem("llr.eraseBrush", String(v)));
+const eraseBrushSize = useBrushSize("llr.eraseBrush", 24, 4, 200);
+const eraseBrush = eraseBrushSize.size;
 // How far past the brush a new stroke's fill reaches and how softly it fades
 // out, in percent of its radius. View state, stamped onto each stroke as it is
 // committed (a fill) or lands (a heal); a committed stroke keeps its own and
@@ -702,6 +705,39 @@ function flushEraseParams(): void {
   }
 }
 function resetErase(): void { erase.splice(0); }
+
+// ── Liquify ──
+//
+// Brushed warps (rendering/liquify.ts): the renderer rebuilds a displacement
+// field from the strokes, so they are all the edit stores. The stroke under
+// the pointer is `liquifyLive`, drawn every frame but committed — one history
+// step — only when the pointer lets go. Strokes are frozen (liquify.ts):
+// snapshots share them, the renderer compares them by identity, and the
+// list is watched for strokes added or removed, not walked point by point.
+const liquify = reactive<LiquifyStroke[]>([]);
+const liquifyLive = shallowRef<LiquifyStroke | null>(null);
+const liquifyMode = ref<LiquifyMode>(
+  LIQUIFY_MODES.find(m => m === localStorage.getItem("llr.liquifyMode")) ?? "push");
+const liquifyBrushSize = useBrushSize("llr.liquifyBrush", 80, 8, 400);
+const liquifyBrush = liquifyBrushSize.size;
+// Strength per tool: a push at full strength keeps the content under the
+// cursor, which is what a push should do by default; the dab tools work by
+// holding, so theirs is a rate.
+const LIQUIFY_STRENGTH_DEFAULT: Record<LiquifyMode, number> = { push: 100, bloat: 60, pinch: 60, restore: 60 };
+const liquifyStrengths = reactive<Record<LiquifyMode, number>>((() => {
+  let stored: Record<string, unknown> = {};
+  try { stored = JSON.parse(localStorage.getItem("llr.liquifyStrengths") ?? "{}") ?? {}; } catch { /* defaults */ }
+  const ok = (v: unknown): v is number => typeof v === "number" && v >= 1 && v <= 100;
+  return Object.fromEntries(LIQUIFY_MODES.map(m => [m, ok(stored[m]) ? stored[m] : LIQUIFY_STRENGTH_DEFAULT[m]])) as Record<LiquifyMode, number>;
+})());
+const liquifyStrength = computed({
+  get: () => liquifyStrengths[liquifyMode.value],
+  set: v => { liquifyStrengths[liquifyMode.value] = v; },
+});
+watch(liquifyStrengths, v => localStorage.setItem("llr.liquifyStrengths", JSON.stringify(v)), { deep: true });
+watch(liquifyMode, v => localStorage.setItem("llr.liquifyMode", v));
+function resetLiquify(): void { liquifyLive.value = null; liquify.splice(0); }
+function undoLiquifyStroke(): void { liquify.pop(); }
 
 // ── Relight (added lights) ──
 //
@@ -814,8 +850,8 @@ const activeBrushComp = computed(() => {
   const c = a ? masks.find(g => g.id === a.gid)?.components[a.idx] : undefined;
   return c && c.type === "brush" ? c : null;
 });
-const brushSize = ref(Number(localStorage.getItem("llr.brushSize")) || 40);
-watch(brushSize, v => localStorage.setItem("llr.brushSize", String(v)));
+const maskBrushSize = useBrushSize("llr.brushSize", 40, 2, 400);
+const brushSize = maskBrushSize.size;
 const brushFeather = ref(60);
 const brushFlow = ref(100);
 const brushErase = ref(false);
@@ -839,6 +875,38 @@ const {
     });
   },
 });
+
+const {
+  overlayRef: liquifyOverlayRef, viewBox: liquifyViewBox, cursor: liquifyCursor, cursorR: liquifyCursorR, innerR: liquifyInnerR,
+  onPointerDown: onLiquifyPointerDown, onPointerMove: onLiquifyPointerMove, onPointerUp: onLiquifyPointerUp,
+  onPointerLeave: onLiquifyPointerLeave, cancel: cancelLiquifyDrag,
+} = useLiquifyEditor({
+  crop, srcW, srcH, brush: liquifyBrush, ofPerScreen,
+  holds: () => liquifyMode.value !== "push",
+  onLive: (points, radius) => {
+    if (liquify.length >= LIQUIFY_MAX_STROKES) return;
+    liquifyLive.value = makeLiquifyStroke(liquifyMode.value, points, radius, liquifyStrength.value / 100);
+  },
+  onDragEnd: () => {
+    const s = liquifyLive.value;
+    liquifyLive.value = null;
+    if (!s) return;
+    // The live stroke object itself: the renderer's field already holds it.
+    liquify.push(s);
+    // One stroke, one undo step, committed now rather than folded into the
+    // next stroke by the history debounce.
+    scheduleHistoryCommit();
+    flushPendingHistory();
+  },
+});
+
+// [ and ] step whichever brush the open panel paints with.
+function activeBrushSize(): BrushSize | null {
+  if (editTab.value === "liquify") return liquifyBrushSize;
+  if (editTab.value === "erase") return eraseBrushSize;
+  if (editTab.value === "masks" && activeBrushComp.value) return maskBrushSize;
+  return null;
+}
 
 // The lens blur's focus point: picked on the image, kept in source-norm like a
 // light's aim point (useFocusPicker), so it stays on its subject through a crop.
@@ -1009,6 +1077,7 @@ const {
   apply: (s) => applySnapshot(s),
   suspended: () => isRestoring,
   onCommitted: () => { schedulePersist(); schedulePreview(); },
+  equal: sameSnapshot,
 });
 
 function captureSnapshot(): NormalizedSnapshot {
@@ -1031,6 +1100,7 @@ function captureSnapshot(): NormalizedSnapshot {
     sonyCameraMatch: sonyCameraMatch.value,
     masks: cloneMasks(masks),
     erase: cloneErase(erase),
+    liquify: liquify.slice(),
     relight: cloneRelight(relight),
     bypass: [...bypass],
   };
@@ -1062,6 +1132,10 @@ function setEditState(stored: Snapshot): void {
   masks.splice(0, masks.length, ...s.masks);
   if (selectedMask.value && !masks.some(g => g.id === selectedMask.value)) selectedMask.value = null;
   erase.splice(0, erase.length, ...s.erase);
+  // A drag in progress was laid on the edit being replaced: it ends here.
+  cancelLiquifyDrag();
+  liquifyLive.value = null;
+  liquify.splice(0, liquify.length, ...s.liquify);
   {
     // In place: the editor holds the lights array itself.
     const r = s.relight;
@@ -1112,6 +1186,7 @@ function describeStep(prev: Snapshot, next: Snapshot): string {
     || prev.sonyCameraMatch !== next.sonyCameraMatch) parts.push(t("panel.creativeLook"));
   if (!same(prev.masks ?? [], next.masks ?? [])) parts.push(t("panel.masks"));
   if (!same(prev.erase ?? [], next.erase ?? [])) parts.push(t("panel.erase"));
+  if (!sameSnapshotField("liquify", prev, next)) parts.push(t("panel.liquify"));
   if (!same(prev.relight ?? defaultRelight(), next.relight ?? defaultRelight())) parts.push(t("panel.relight"));
   if (!parts.length) return t("history.edit");
   return parts.length > 3 ? `${parts.slice(0, 3).join(", ")} +${parts.length - 3}` : parts.join(", ");
@@ -1356,6 +1431,7 @@ const EDIT_TABS: { key: EditTab; icon: Icon }[] = [
   { key: "color", icon: IconPalette },
   { key: "masks", icon: IconDashedCircle },
   { key: "erase", icon: IconEraserSparkle },
+  { key: "liquify", icon: IconHandGrab },
   { key: "relight", icon: IconLightbulb },
   { key: "effects", icon: IconCameraLens },
   { key: "detail", icon: IconAsterisk },
@@ -1408,6 +1484,7 @@ const tabEdited = computed<Record<EditTab, boolean>>(() => ({
   color: groups.some(g => g.tab === "color" && groupEdited(g)) || hslEdited.value || gradingEdited.value,
   masks: masks.length > 0,
   erase: erase.length > 0,
+  liquify: liquify.length > 0,
   relight: relightActive(relight),
   effects: groups.some(g => g.tab === "effects" && groupEdited(g)),
   recipes: false,
@@ -1637,7 +1714,7 @@ async function loadSource(id: string, opts: { resetView?: boolean; cause?: Decod
     // uploadImage emptied the mask layers: hand over what belongs to this frame.
     brushDrawn = null;
     if (aiMasks && aiMasks.key !== frameKey()) { aiMasks = null; aiReady.value = false; }
-    if (aiMasks) webglRenderer.uploadMaskLayer(AUX_LAYER.ai, aiMasks);
+    if (aiMasks) webglRenderer.uploadAuxLayer(AUX_LAYER.ai, aiMasks);
     void ensureAiMasks();
     bakeCurveLUT();
     webglRenderer.uploadProfileCurveLUT(profileCurveLUT);
@@ -1770,6 +1847,7 @@ function buildPipelineParams(
   const lensCa = lensCorr?.caR && lensCorr.caB ? { lensCaR: lensCorr.caR, lensCaB: lensCorr.caB } : {};
   return {
     lensDist, lensVig, ...lensCa,
+    liquify: s ? s.liquify : liquifyLive.value ? [...liquify, liquifyLive.value] : liquify,
     exposure: r.exposure,
     saturation: 1 + r.saturation / 100,
     highlights: r.highlights / 100,
@@ -2299,6 +2377,13 @@ function onKeyDown(e: KeyboardEvent): void {
     if (cropMode.value && e.key === "o") { e.preventDefault(); cycleCropGuide(); return; }
   }
 
+  // [ and ] resize whichever brush the open panel paints with.
+  if (!inEditableText && libraryView.value === "develop" && !cropMode.value
+    && (e.key === "[" || e.key === "]") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const b = activeBrushSize();
+    if (b) { e.preventDefault(); b.step(e.key === "]" ? 1 : -1); return; }
+  }
+
   // Erase: Enter fills what the draft has brushed, Esc drops it.
   if (!inEditableText && eraseDraft.value && editTab.value === "erase" && libraryView.value === "develop" && !cropMode.value) {
     if (e.key === "Enter") { e.preventDefault(); commitEraseDraft(); return; }
@@ -2364,17 +2449,23 @@ watch(showOriginal, () => {
 // second deep watcher over the same objects would re-traverse them on every
 // slider input for no benefit (history/persist scheduling self-guards on
 // isRestoring and is debounced).
-watch([recipe, hslHue, hslSat, hslLum, grading, masks, relight, () => [...bypass]], () => {
+function onDrawnEdit(): void {
   if (!isRestoring) scheduleWebGLDraw();
   scheduleHistoryCommit();
   schedulePersist();
   schedulePreview();
-}, { deep: true });
+}
+watch([recipe, hslHue, hslSat, hslLum, grading, masks, relight, () => [...bypass]], onDrawnEdit, { deep: true });
+// Strokes are frozen, so only the list's slots can change: tracking those,
+// not every point (as the deep watcher above would), is enough.
+watch(() => liquify.slice(), onDrawnEdit);
 // The switches that reach something other than a draw parameter: the curve
 // LUT bake (the tone group's Basic terms rebake on their own, drawWebGL
 // compares them per frame) and the output geometry.
 watch(() => bypass.has("curve"), () => { if (webglRenderer && !isRestoring) bakeCurveLUT(); });
 watch(() => bypass.has("transform"), () => { if (!isRestoring) scheduleCropRender(); });
+// The stroke under the pointer is drawn, not yet an edit.
+watch(liquifyLive, () => scheduleWebGLDraw());
 // The overlay is a draw parameter, not an edit: redraw, no history.
 watch([maskPreview, selectedMask], () => scheduleWebGLDraw());
 watch(viewSettings, () => { scheduleWebGLDraw(); schedulePersist(); }, { deep: true });
@@ -2573,7 +2664,7 @@ const { notice: aiAnalysisNotice, ensure: ensureAiMasks } = useWorkerAnalysis<Ai
   apply: (key, res) => {
     aiMasks = { key, ...res };
     aiReady.value = true;
-    webglRenderer?.uploadMaskLayer(AUX_LAYER.ai, res);
+    webglRenderer?.uploadAuxLayer(AUX_LAYER.ai, res);
     scheduleWebGLDraw();
   },
 });
@@ -2590,7 +2681,7 @@ function syncBrushLayer(p: Partial<EditParams> & { maskBrushes?: BrushStroke[][]
   const d = brushDrawn;
   if (d && d.w === dims[0] && d.h === dims[1] && sameBrushes(d.brushes, brushes)) return;
   brushDrawn = { w: dims[0], h: dims[1], brushes: brushes.map(s => s.slice()) };
-  webglRenderer.uploadMaskLayer(AUX_LAYER.brush, brushes.length
+  webglRenderer.uploadAuxLayer(AUX_LAYER.brush, brushes.length
     ? { data: rasterBrushes(brushes, dims[0], dims[1]), w: dims[0], h: dims[1] } : null);
 }
 
@@ -2732,6 +2823,7 @@ function resetRecipe(): void {
   resetCurve();
   masks.splice(0);
   erase.splice(0);
+  resetLiquify();
   resetRelight();
 }
 
@@ -3597,9 +3689,9 @@ function buildPlan(
       const p = params as Partial<EditParams> & { maskBrushes?: BrushStroke[][]; maskUsesAi?: boolean };
       const dims = r.auxDims();
       if (dims && p.maskBrushes?.length) {
-        r.uploadMaskLayer(AUX_LAYER.brush, { data: rasterBrushes(p.maskBrushes, dims[0], dims[1]), w: dims[0], h: dims[1] });
+        r.uploadAuxLayer(AUX_LAYER.brush, { data: rasterBrushes(p.maskBrushes, dims[0], dims[1]), w: dims[0], h: dims[1] });
       }
-      if (p.maskUsesAi && extra.ai) r.uploadMaskLayer(AUX_LAYER.ai, extra.ai);
+      if (p.maskUsesAi && extra.ai) r.uploadAuxLayer(AUX_LAYER.ai, extra.ai);
     },
     relightGeometry: snapshotNeedsGeometry({ ...settings, recipe: effectiveRecipe(settings.recipe, off), masks: off.has("masks") ? [] : settings.masks }) ? extra.relightGeometry : null,
     // Absent means as shot, same as everywhere else — the full-res decode then
@@ -4014,6 +4106,19 @@ const vWheelAdjust = {
           </template>
           <path v-if="eraseLivePath" class="erase-stroke is-live" :d="eraseLivePath" :stroke-width="2 * eraseCursorR" />
           <circle v-if="eraseCursor" class="erase-cursor" :cx="eraseCursor.x" :cy="eraseCursor.y" :r="eraseCursorR" />
+        </svg>
+        <!-- Liquify brush (useLiquifyEditor): same box as the crop overlay; the
+             warp itself is the feedback, so only the cursor is drawn. -->
+        <svg v-show="editTab === 'liquify' && !cropMode && webglRenderer != null" ref="liquifyOverlayRef"
+          class="crop-overlay erase-overlay liquify-overlay" :class="{ 'is-passthrough': spaceHeld }"
+          :style="{ transform: displayTransform, width: imageW + 'px', height: imageH + 'px' }"
+          :viewBox="liquifyViewBox" preserveAspectRatio="none"
+          @pointerdown="onLiquifyPointerDown" @pointermove="onLiquifyPointerMove" @pointerup="onLiquifyPointerUp"
+          @pointercancel="onLiquifyPointerUp" @pointerleave="onLiquifyPointerLeave">
+          <template v-if="liquifyCursor">
+            <circle class="erase-cursor" :cx="liquifyCursor.x" :cy="liquifyCursor.y" :r="liquifyCursorR" />
+            <circle class="erase-cursor liquify-falloff" :cx="liquifyCursor.x" :cy="liquifyCursor.y" :r="liquifyInnerR" />
+          </template>
         </svg>
         <!-- Brush mask painter: the erase brush's editor, painting into the
              active brush component (activeBrush) instead. -->
@@ -4656,7 +4761,7 @@ const vWheelAdjust = {
           {{ eraseMode === 'heal' ? t('erase.healHint') : eraseNotice ?? t('erase.hint') }}</p>
         <progress v-if="eraseDownloading" class="erase-progress" :value="eraseStatus?.received ?? 0" :max="eraseStatus?.total || 1" />
         <button v-if="eraseStatus?.reason === 'models-missing' && eraseStatus.detail" class="ghost" type="button" @click="refreshEraseStatus(true)">{{ t('erase.retryDownload') }}</button>
-        <SliderRow v-model="eraseBrush" :label="t('erase.brush')" :min="4" :max="200" :reset-value="24" />
+        <SliderRow v-model="eraseBrush" :label="t('brush.size')" :min="eraseBrushSize.min" :max="eraseBrushSize.max" :reset-value="eraseBrushSize.def" />
         <SliderRow v-model="eraseGrow" :label="t('erase.grow')" :min="0" :max="100" :reset-value="15" />
         <SliderRow v-model="eraseFeather" :label="t('erase.feather')" :min="0" :max="100" :reset-value="35" />
         <!-- The fill being brushed: its strokes so far, and the button that runs it. -->
@@ -4692,6 +4797,27 @@ const vWheelAdjust = {
             </div>
           </li>
         </ol>
+      </section>
+
+      <section class="panel" v-if="editTab === 'liquify' && activeSource">
+        <header class="panel-head">
+          <span class="panel-title">
+            {{ t('panel.liquify') }}
+            <span v-if="liquify.length" class="panel-dot" aria-hidden="true" />
+          </span>
+          <button class="ghost ghost-icon" type="button" :disabled="!liquify.length" :title="t('common.reset')" :aria-label="t('common.reset')" @click="resetLiquify"><JIcon :icon="IconReset" /></button>
+        </header>
+        <div class="curve-tabs" :aria-label="t('liquify.mode')">
+          <button v-for="m in LIQUIFY_MODES" :key="m" type="button"
+            :class="['curve-tab', { active: liquifyMode === m }]" @click="liquifyMode = m">{{ t(`liquify.${m}`) }}</button>
+        </div>
+        <SliderRow v-model="liquifyBrush" :label="t('brush.size')" :min="liquifyBrushSize.min" :max="liquifyBrushSize.max" :reset-value="liquifyBrushSize.def" />
+        <SliderRow v-model="liquifyStrength" :label="t('liquify.strength')" :min="1" :max="100" :reset-value="LIQUIFY_STRENGTH_DEFAULT[liquifyMode]" />
+        <p v-if="liquify.length >= LIQUIFY_MAX_STROKES" class="control-note is-warn">{{ t('liquify.full', { n: LIQUIFY_MAX_STROKES }) }}</p>
+        <div class="erase-draft">
+          <span class="erase-draft-count">{{ t('brush.count', { n: liquify.length }) }}</span>
+          <button class="ghost" type="button" :disabled="!liquify.length" @click="undoLiquifyStroke">{{ t('liquify.undoStroke') }}</button>
+        </div>
       </section>
 
       <!-- Relight: global light controls, then the rig (click the image to add). -->
@@ -4816,7 +4942,7 @@ const vWheelAdjust = {
                 </div>
                 <p class="control-note">{{ t('brush.count', { n: c.strokes.length }) }}</p>
                 <template v-if="activeBrush?.gid === g.id && activeBrush?.idx === i">
-                  <SliderRow v-model="brushSize" :label="t('brush.size')" :min="2" :max="400" :reset-value="40" />
+                  <SliderRow v-model="brushSize" :label="t('brush.size')" :min="maskBrushSize.min" :max="maskBrushSize.max" :reset-value="maskBrushSize.def" />
                   <SliderRow v-model="brushFeather" :label="t('brush.feather')" :min="0" :max="100" :reset-value="60" />
                   <SliderRow v-model="brushFlow" :label="t('brush.flow')" :min="5" :max="100" :reset-value="100" />
                 </template>

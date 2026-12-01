@@ -21,6 +21,7 @@ import {
   SPICA_CODE_COUNT, SPICA_LUT, SPICA_TABLE_COUNT, SPICA_TAP_COUNT, SPICA_WEIGHTS,
 } from "./spica-tables";
 import { LENS_IDENTITY, LENS_KNOTS, lensCaFillScale, lensFillScale } from "./lens";
+import { LiquifyBuilder, type LiquifyStroke } from "./liquify";
 import { computeWbMatrix, halfToFloat, ppLuma } from "./color-spaces";
 import { LUT_SIZE, buildToneCurveLUT, defaultToneCurve } from "./curve";
 import { LOG2_MID } from "./tonal-model";
@@ -85,6 +86,9 @@ export interface EditParams {
   // source texcoord (negative = the frame's centre).
   fogAmount?: number; fogStart?: number;
   lensBlurAmount?: number; lensBlurRange?: number; lensBlurFocus?: [number, number];
+  // Liquify strokes (liquify.ts); the renderer builds the field from them at
+  // the source's own shape, so a preview and its export warp alike.
+  liquify?: readonly LiquifyStroke[];
   // Defringe: purple and green amounts 0..1.
   defringePurple?: number; defringeGreen?: number;
   // The finish pass (passes.ts FINISH_SHADER): output sharpening (amount 0..1,
@@ -425,8 +429,8 @@ const RELIGHT_GEO_UNIT = 13;
 // render's, so a preview and its export read the same layers.
 const AUX_UNIT = 14;
 const AUX_LONG = 1600;
-export const AUX_LAYER = { lensBlur: 0, shadow: 1, ai: 2, brush: 3 } as const;
-const AUX_LAYERS = 4;
+export const AUX_LAYER = { lensBlur: 0, shadow: 1, ai: 2, brush: 3, liquify: 4 } as const;
+const AUX_LAYERS = 5;
 // The widest circle of confusion the lens blur draws at full amount, as a
 // fraction of the aux long edge.
 const LENS_BLUR_MAX_FRAC = 0.03;
@@ -623,9 +627,11 @@ export class PipelineRenderer {
   private auxDummy: WebGLTexture | null = null;
   private auxCopyProg: WebGLProgram | null = null;
   private shadowReady = false;
-  // Mask layers handed over from outside (AI mattes, rasterised brushes), kept
-  // so a remade aux array (another size) can be refilled without asking again.
-  private auxLayerData = new Map<number, { data: Uint8Array; w: number; h: number }>();
+  // What each aux layer was last filled from — the masks handed over from
+  // outside (AI mattes, rasterised brushes, RGBA8 rows top-down) and the
+  // liquify field built here (RG float rows bottom-up) — kept so a remade aux
+  // array (another size) can be refilled without asking again.
+  private auxLayerData = new Map<number, { data: Uint8Array | Float32Array; w: number; h: number }>();
   private relightShadowProg: WebGLProgram | null = null;
   private relightBlurProg: WebGLProgram | null = null;
   private relightShadowKey = "";
@@ -643,6 +649,11 @@ export class PipelineRenderer {
   private finishTargets = new Map<string, RenderTarget>();
   private texWidth = 0;
   private texHeight = 0;
+  // This image's liquify field (liquify.ts), and the revision last written
+  // into its aux layer.
+  private liquify: LiquifyBuilder | null = null;
+  private liquifyRev = -1;
+  private liquifyActive = false;
   // Output (canvas / render) dimensions — equal to the texture dims for an
   // un-cropped frame, but the crop box / straighten bbox otherwise.
   private outWidth = 0;
@@ -942,10 +953,11 @@ export class PipelineRenderer {
   }
 
   /**
-   * Fill an aux layer from RGBA8 rows (top-down, the decode's orientation) of
-   * any size; null empties it. Kept, and rewritten whenever the array is remade.
+   * Fill an aux layer from RGBA8 rows (top-down, the decode's orientation) or
+   * from two-channel float rows (bottom-up, texcoord order) of any size; null
+   * empties it. Kept, and rewritten whenever the array is remade.
    */
-  uploadMaskLayer(layer: number, image: { data: Uint8Array; w: number; h: number } | null): void {
+  uploadAuxLayer(layer: number, image: { data: Uint8Array | Float32Array; w: number; h: number } | null): void {
     if (image) this.auxLayerData.set(layer, image);
     else this.auxLayerData.set(layer, { data: new Uint8Array(4), w: 1, h: 1 });
     if (this.ensureAux()) this.writeLayerData(layer);
@@ -957,10 +969,15 @@ export class PipelineRenderer {
     if (!img) return;
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, img.w, img.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    if (img.data instanceof Float32Array) {
+      // RG16F: always LINEAR-filterable, and the array it lands in is 16F anyway.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, img.w, img.h, 0, gl.RG, gl.FLOAT, img.data);
+    } else {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, img.w, img.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    }
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1024,8 +1041,11 @@ export class PipelineRenderer {
     }
     this.texWidth = width; this.texHeight = height;
     this.sourceSerial++;
-    // Another image: its mask layers are the caller's to hand over again.
+    // Another image: its mask layers are the caller's to hand over again,
+    // and its liquify field is built anew at its shape.
     this.auxLayerData.clear();
+    this.liquify = null;
+    this.liquifyRev = -1;
     this.releaseAux();
     this.sceneLevel = sceneLevel(pixels, width * height);
     if (this.sourceTex) gl.deleteTexture(this.sourceTex);
@@ -1717,6 +1737,7 @@ export class PipelineRenderer {
     const gl = this.gl;
     if (!this.sourceTex) return;
     this.updateLensBlur(p);
+    this.updateLiquify(p);
     // The finish pass, when on, takes everything below into a frame of its own
     // and draws the last step into `finalFbo` itself.
     const finishTarget = this.finishActive(p) ? this.prepareFinish(w, h) : null;
@@ -1847,6 +1868,23 @@ export class PipelineRenderer {
       gl.uniform4f(u("u_vignette"), p.vigAmount ?? 0, p.vigMid ?? 0.5, p.vigFeather ?? 0.5, p.vigRound ?? 0);
       gl.uniform3f(u("u_grain"), p.grainAmount ?? 0, Math.max(0.5, p.grainSize ?? 1.5), p.grainRough ?? 0.5);
     });
+  }
+
+  /**
+   * Bring the liquify layer up to p.liquify. The builder applies only what
+   * changed and says so by its revision; the layer is written only then.
+   * Without an aux array (no float render targets) there is no liquify.
+   */
+  private updateLiquify(p: EditParams): void {
+    const strokes = p.liquify ?? [];
+    if (!strokes.length || !this.texWidth) { this.liquifyActive = false; return; }
+    this.liquify ??= new LiquifyBuilder(this.texWidth, this.texHeight);
+    const { field, rev } = this.liquify.update(strokes);
+    if (rev !== this.liquifyRev) {
+      this.liquifyRev = rev;
+      this.uploadAuxLayer(AUX_LAYER.liquify, { data: field.data, w: field.w, h: field.h });
+    }
+    this.liquifyActive = !!this.aux;
   }
 
   /**
@@ -3114,6 +3152,7 @@ export class PipelineRenderer {
     const lensActive = (p.lensDist?.some((v) => v !== 1) ?? false)
       || (p.lensVig?.some((v) => v !== 1) ?? false) || caActive;
     i("u_lensActive", lensActive ? 1 : 0);
+    i("u_liqActive", this.liquifyActive ? 1 : 0);
     i("u_lensCaActive", caActive ? 1 : 0);
     if (lensActive) {
       for (let k = 0; k < LENS_KNOTS; k++) {

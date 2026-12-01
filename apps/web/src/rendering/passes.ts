@@ -439,6 +439,11 @@ uniform vec4 u_dcpMatchDims;
 uniform int u_dcpMatchActive;   // the Camera Match toggle, now a uniform
 uniform int u_displayGamut;     // 0 = sRGB, 1 = Display-P3
 uniform vec3 u_bgColor;         // display-encoded fill for areas outside the image (crop editor)
+// Liquify (liquify.ts): a displacement field in texcoord units over the
+// lens-corrected source frame, in the aux array's layer 4 (pipeline-renderer
+// AUX_LAYER.liquify). Not a sampler of its own: this pass already binds 15,
+// and ANGLE's D3D11 backend drops the context on a 16th. Off = 0.
+uniform int u_liqActive;
 // Lens corrections (per-shot radial tables from the RAW's metadata; lens.ts).
 // Both tables sit on the canonical knot grid in radius normalised to the source
 // half-diagonal. u_lensDist is the sampling factor toward the recorded frame
@@ -865,6 +870,12 @@ void main() {
     outColor = vec4(u_bgColor, 1.0);
     return;
   }
+  // Liquify next: everything below — lens, masks, every source-frame
+  // texture — reads the warped position, so the warp moves the pixels and
+  // whatever is attached to them alike. A pixel of the frame stays one: a
+  // warp reaching past the border takes the edge, as Photoshop's does, rather
+  // than the workspace background.
+  if (u_liqActive == 1) v_texCoord = clamp(v_texCoord + texture(u_aux, vec3(v_texCoord, 4.0)).rg, 0.0, 1.0);
 
   // --- Lens corrections: radial distortion warp + vignette gain ---
   // v_texCoord is full-source UV (post crop transform), so the warp is anchored
@@ -2533,7 +2544,7 @@ export const PASSES: PassDef[] = [
     "u_droGridActive", "u_dro_grid", "u_droGridDims", "u_droGridU", "u_droGridV",
     "u_dcp_hsm", "u_dcp_look", "u_dcp_match",
     "u_dcpHsmDims", "u_dcpLookDims", "u_dcpMatchDims", "u_dcpMatchActive",
-    "u_lensActive", "u_lensScale", "u_lensNorm", "u_lensCaActive",
+    "u_lensActive", "u_lensScale", "u_lensNorm", "u_lensCaActive", "u_liqActive",
     ...Array.from({ length: LENS_KNOTS }, (_, k) => `u_lensDist[${k}]`),
     ...Array.from({ length: LENS_KNOTS }, (_, k) => `u_lensVig[${k}]`),
     ...Array.from({ length: LENS_KNOTS }, (_, k) => `u_lensCaR[${k}]`),
