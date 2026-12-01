@@ -1,4 +1,3 @@
-import { markRaw } from "vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fitForKeepalive, KEEPALIVE_BUDGET_BYTES, packEdit, trimEdit, unpackEdit, type PersistedEdit, type StoredEdit } from "../edits";
@@ -63,7 +62,7 @@ function brushed(n: number, points = 200): PersistedEdit<Snap> {
   let strokes: LiquifyStroke[] = [];
   for (let i = 0; i < n; i++) {
     const p = Array.from({ length: points }, () => [rnd(), rnd()] as [number, number]);
-    strokes = [...strokes, markRaw(makeLiquifyStroke(i % 2 ? "bloat" : "push", p, 0.05, 0.5))];
+    strokes = [...strokes, makeLiquifyStroke(i % 2 ? "bloat" : "push", p, 0.05, 0.5)];
     history.push({ ...base, liquify: strokes });
   }
   return { snapshot: history.at(-1)!, history, historyIndex: history.length - 1 };
@@ -102,7 +101,9 @@ describe("packEdit / unpackEdit", () => {
     expect(back.snapshot.liquify[0]).toBe(first);
     // normalizeSnapshot passes valid strokes through by identity, so the
     // restored undo stack hands the renderer strokes it already knows.
-    expect(normalizeSnapshot(back.history[5]).liquify[0]).toBe(normalizeSnapshot(back.snapshot).liquify[0]);
+    const read = normalizeSnapshot(back.history[5]).liquify[0];
+    expect(read).toBe(normalizeSnapshot(back.snapshot).liquify[0]);
+    expect(Object.isFrozen(read)).toBe(true);
   });
 
   it("reads a record stored before the table existed exactly as before", () => {
