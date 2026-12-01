@@ -411,7 +411,7 @@ async function routeCatalog(pathname: string, method: string, request: IncomingM
     return;
   }
   if (editId && method === "PUT") {
-    const body = await readJson<{ snapshot?: unknown; history?: unknown; historyIndex?: unknown }>(request);
+    const body = await readJson<{ snapshot?: unknown; history?: unknown; historyIndex?: unknown; liquify?: unknown }>(request);
     catalog.putEdit(editId, validateEdit(body));
     sendJson(response, { ok: true });
     return;
@@ -458,13 +458,14 @@ function photoIdsFromBody(value: unknown): string[] {
   return value as string[];
 }
 
-function validateEdit(body: { snapshot?: unknown; history?: unknown; historyIndex?: unknown }): { snapshot: unknown; history: unknown[]; historyIndex: number } {
-  const { snapshot, history, historyIndex } = body;
+function validateEdit(body: { snapshot?: unknown; history?: unknown; historyIndex?: unknown; liquify?: unknown }): { snapshot: unknown; history: unknown[]; historyIndex: number; liquify?: unknown[] } {
+  const { snapshot, history, historyIndex, liquify } = body;
   if (!snapshot || typeof snapshot !== "object" || !Array.isArray(history)) throw new HttpError(400, "Invalid edit");
   if (typeof historyIndex !== "number" || !Number.isInteger(historyIndex) || historyIndex < 0 || historyIndex >= Math.max(1, history.length)) {
     throw new HttpError(400, "Invalid historyIndex");
   }
-  return { snapshot, history, historyIndex };
+  if (liquify !== undefined && !Array.isArray(liquify)) throw new HttpError(400, "Invalid liquify");
+  return { snapshot, history, historyIndex, ...(liquify === undefined ? {} : { liquify }) };
 }
 
 // The record as the browser sees it: the row plus where its images are. The

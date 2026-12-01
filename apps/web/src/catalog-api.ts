@@ -4,7 +4,7 @@
 
 import { API } from "./api";
 import type { FolderRow } from "./catalogTree";
-import type { PersistedEdit } from "./edits";
+import { packEdit, unpackEdit, type PersistedEdit, type StoredEdit } from "./edits";
 import type { Photo } from "./ui";
 
 export class ApiError extends Error {
@@ -95,13 +95,14 @@ export async function deletePhotos(ids: string[], opts: { keepalive?: boolean } 
 
 /** Null when nothing has been stored for the photo yet (it is at its defaults). */
 export async function getEdit<S>(id: string): Promise<PersistedEdit<S> | null> {
-  return (await request<{ edit: PersistedEdit<S> | null }>(`/photos/${id}/edit`)).edit;
+  const { edit } = await request<{ edit: StoredEdit | null }>(`/photos/${id}/edit`);
+  return edit ? unpackEdit<S>(edit) : null;
 }
 
 // `keepalive` lets the request outlive the page (the unload flush); the
 // browser caps such bodies at ~64 KB, which edits.ts fitForKeepalive respects.
 export async function putEdit<S>(id: string, edit: PersistedEdit<S>, opts: { keepalive?: boolean } = {}): Promise<void> {
-  await request(`/photos/${id}/edit`, json("PUT", edit, { keepalive: opts.keepalive === true }));
+  await request(`/photos/${id}/edit`, json("PUT", packEdit(edit), { keepalive: opts.keepalive === true }));
 }
 
 // The client's rendering of the photo's edit; answers with the record, whose
