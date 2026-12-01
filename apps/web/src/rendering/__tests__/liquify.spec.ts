@@ -38,6 +38,12 @@ describe("liquify field", () => {
     expect(normalizeLiquify([back!])[0]).toBe(back);
   });
 
+  it("never lays a non-finite radius, strength or point", () => {
+    const s = makeLiquifyStroke("push", [[0.1, 0.1], [Number.NaN, 0.2], [0.3, 0.1]], Number.NaN, Number.NaN);
+    expect(Number.isFinite(s.radius) && Number.isFinite(s.strength)).toBe(true);
+    expect(s.points).toEqual([[0.1, 0.1], [0.3, 0.1]]);
+  });
+
   it("lays strokes on the stored grid of 1e-5", () => {
     const s = makeLiquifyStroke("push", [[0.123456789, 0.987654321]], 0.05, 0.5);
     expect(s.points[0]).toEqual([0.12346, 0.98765]);

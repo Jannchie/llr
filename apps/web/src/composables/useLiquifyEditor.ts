@@ -97,5 +97,12 @@ export function useLiquifyEditor(opts: {
 
   function onPointerLeave(): void { if (!drawing) cursor.value = null; }
 
-  return { overlayRef, viewBox, cursor, cursorR, innerR, onPointerDown, onPointerMove, onPointerUp, onPointerLeave };
+  /** Drop the drag in progress without reporting its end: the edit it was
+   * laid on has been replaced (undo, another photo). */
+  function cancel(): void {
+    drawing = false;
+    window.clearInterval(holdTimer);
+  }
+
+  return { overlayRef, viewBox, cursor, cursorR, innerR, onPointerDown, onPointerMove, onPointerUp, onPointerLeave, cancel };
 }

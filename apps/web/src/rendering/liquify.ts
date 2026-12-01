@@ -56,6 +56,9 @@ const MAX_RADIUS = 0.5;
 // what a stroke costs in the stored edit.
 const q = (x: number): number => Math.round(x * 1e5) / 1e5;
 
+const finitePoint = (p: unknown): p is [number, number] =>
+  Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]);
+
 // Every stroke this module made or checked: frozen, and within every limit.
 // Frozen is what keeps the immutability promise above, and Vue leaves frozen
 // objects unproxied, so the renderer and the history compare them by identity.
@@ -72,16 +75,15 @@ function seal(s: LiquifyStroke): LiquifyStroke {
  * is read back as. Points are rounded, so the live stroke and the one stored
  * are the same numbers. */
 export function makeLiquifyStroke(mode: LiquifyMode, points: readonly (readonly [number, number])[], radius: number, strength: number): LiquifyStroke {
+  // NaN passes min/max untouched and would poison the whole field.
+  const r = Number.isFinite(radius) ? radius : 1e-4, k = Number.isFinite(strength) ? strength : 0;
   return seal({
     mode,
-    points: points.slice(0, LIQUIFY_MAX_POINTS).map(([u, v]) => [q(u), q(v)] as [number, number]),
-    radius: Math.min(Math.max(radius, 1e-4), MAX_RADIUS),
-    strength: Math.min(Math.max(strength, 0), 1),
+    points: points.slice(0, LIQUIFY_MAX_POINTS).filter(finitePoint).map(([u, v]) => [q(u), q(v)] as [number, number]),
+    radius: Math.min(Math.max(r, 1e-4), MAX_RADIUS),
+    strength: Math.min(Math.max(k, 0), 1),
   });
 }
-
-const finitePoint = (p: unknown): p is [number, number] =>
-  Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]);
 
 /**
  * A stored stroke list, read back. A stroke this module already knows is

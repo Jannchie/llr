@@ -725,8 +725,10 @@ const liquifyBrush = liquifyBrushSize.size;
 // holding, so theirs is a rate.
 const LIQUIFY_STRENGTH_DEFAULT: Record<LiquifyMode, number> = { push: 100, bloat: 60, pinch: 60, restore: 60 };
 const liquifyStrengths = reactive<Record<LiquifyMode, number>>((() => {
-  try { return { ...LIQUIFY_STRENGTH_DEFAULT, ...JSON.parse(localStorage.getItem("llr.liquifyStrengths") ?? "{}") }; }
-  catch { return { ...LIQUIFY_STRENGTH_DEFAULT }; }
+  let stored: Record<string, unknown> = {};
+  try { stored = JSON.parse(localStorage.getItem("llr.liquifyStrengths") ?? "{}") ?? {}; } catch { /* defaults */ }
+  const ok = (v: unknown): v is number => typeof v === "number" && v >= 1 && v <= 100;
+  return Object.fromEntries(LIQUIFY_MODES.map(m => [m, ok(stored[m]) ? stored[m] : LIQUIFY_STRENGTH_DEFAULT[m]])) as Record<LiquifyMode, number>;
 })());
 const liquifyStrength = computed({
   get: () => liquifyStrengths[liquifyMode.value],
@@ -877,7 +879,7 @@ const {
 const {
   overlayRef: liquifyOverlayRef, viewBox: liquifyViewBox, cursor: liquifyCursor, cursorR: liquifyCursorR, innerR: liquifyInnerR,
   onPointerDown: onLiquifyPointerDown, onPointerMove: onLiquifyPointerMove, onPointerUp: onLiquifyPointerUp,
-  onPointerLeave: onLiquifyPointerLeave,
+  onPointerLeave: onLiquifyPointerLeave, cancel: cancelLiquifyDrag,
 } = useLiquifyEditor({
   crop, srcW, srcH, brush: liquifyBrush, ofPerScreen,
   holds: () => liquifyMode.value !== "push",
@@ -1130,6 +1132,8 @@ function setEditState(stored: Snapshot): void {
   masks.splice(0, masks.length, ...s.masks);
   if (selectedMask.value && !masks.some(g => g.id === selectedMask.value)) selectedMask.value = null;
   erase.splice(0, erase.length, ...s.erase);
+  // A drag in progress was laid on the edit being replaced: it ends here.
+  cancelLiquifyDrag();
   liquifyLive.value = null;
   liquify.splice(0, liquify.length, ...s.liquify);
   {
@@ -4809,6 +4813,7 @@ const vWheelAdjust = {
         </div>
         <SliderRow v-model="liquifyBrush" :label="t('brush.size')" :min="liquifyBrushSize.min" :max="liquifyBrushSize.max" :reset-value="liquifyBrushSize.def" />
         <SliderRow v-model="liquifyStrength" :label="t('liquify.strength')" :min="1" :max="100" :reset-value="LIQUIFY_STRENGTH_DEFAULT[liquifyMode]" />
+        <p v-if="liquify.length >= LIQUIFY_MAX_STROKES" class="control-note is-warn">{{ t('liquify.full', { n: LIQUIFY_MAX_STROKES }) }}</p>
         <div class="erase-draft">
           <span class="erase-draft-count">{{ t('brush.count', { n: liquify.length }) }}</span>
           <button class="ghost" type="button" :disabled="!liquify.length" @click="undoLiquifyStroke">{{ t('liquify.undoStroke') }}</button>

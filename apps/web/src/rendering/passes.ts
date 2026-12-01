@@ -863,11 +863,6 @@ vec3 wbNeighbourhood(vec2 lensUV, float lensGain) {
 
 void main() {
   vec2 v_texCoord = v_texCoordH.xy / v_texCoordH.z;
-  // Liquify first: everything below — lens, masks, every source-frame
-  // texture — reads the warped position, so the warp moves the pixels and
-  // whatever is attached to them alike. The bounds test then sees where the
-  // warp actually samples.
-  if (u_liqActive == 1) v_texCoord += texture(u_aux, vec3(v_texCoord, 4.0)).rg;
   // Outside the source image (rotated/straightened corners in the crop editor,
   // or past the horizon of a perspective): paint the workspace background
   // instead of smearing edge texels.
@@ -875,6 +870,12 @@ void main() {
     outColor = vec4(u_bgColor, 1.0);
     return;
   }
+  // Liquify next: everything below — lens, masks, every source-frame
+  // texture — reads the warped position, so the warp moves the pixels and
+  // whatever is attached to them alike. A pixel of the frame stays one: a
+  // warp reaching past the border takes the edge, as Photoshop's does, rather
+  // than the workspace background.
+  if (u_liqActive == 1) v_texCoord = clamp(v_texCoord + texture(u_aux, vec3(v_texCoord, 4.0)).rg, 0.0, 1.0);
 
   // --- Lens corrections: radial distortion warp + vignette gain ---
   // v_texCoord is full-source UV (post crop transform), so the warp is anchored
