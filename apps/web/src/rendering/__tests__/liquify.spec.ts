@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { cloneLiquify, LiquifyBuilder, LiquifyField, liquifyGridDims, makeLiquifyStroke, normalizeLiquify, type LiquifyStroke } from "../liquify";
+import { LiquifyBuilder, LiquifyField, makeLiquifyStroke, normalizeLiquify, type LiquifyStroke } from "../liquify";
 
 const W = 6000, H = 4000;
-const [GW, GH] = liquifyGridDims(W, H);
+// What a stored edit read back hands over: equal strokes, new objects.
+const cloneLiquify = (ss: LiquifyStroke[]): LiquifyStroke[] => structuredClone(ss);
 
 /** D at the cell nearest texcoord (u, v). */
 function at(f: LiquifyField, u: number, v: number): [number, number] {
@@ -15,8 +16,8 @@ const push = (points: [number, number][], strength = 1): LiquifyStroke => ({ mod
 
 describe("liquify field", () => {
   it("sizes the grid to the frame's aspect", () => {
-    expect(GW).toBe(512);
-    expect(GH).toBe(341);
+    const f = new LiquifyField(W, H);
+    expect([f.w, f.h]).toEqual([512, 341]);
   });
 
   it("reads stored strokes back as the same objects, within limits", () => {
@@ -29,6 +30,14 @@ describe("liquify field", () => {
     expect(out[1]).toEqual({ mode: "push", points: [[0.1, 0.1], [0.3, 0.1]], radius: 0.5, strength: 1 });
   });
 
+  it("freezes the strokes it makes or reads back", () => {
+    const s = makeLiquifyStroke("bloat", [[0.5, 0.5]], 0.1, 0.6);
+    expect(Object.isFrozen(s) && Object.isFrozen(s.points) && Object.isFrozen(s.points[0])).toBe(true);
+    const [back] = normalizeLiquify(structuredClone([s]));
+    expect(Object.isFrozen(back)).toBe(true);
+    expect(normalizeLiquify([back!])[0]).toBe(back);
+  });
+
   it("lays strokes on the stored grid of 1e-5", () => {
     const s = makeLiquifyStroke("push", [[0.123456789, 0.987654321]], 0.05, 0.5);
     expect(s.points[0]).toEqual([0.12346, 0.98765]);
@@ -36,7 +45,7 @@ describe("liquify field", () => {
 
   it("push moves the content under the brush with the pointer", () => {
     // Source-norm y down: a drag to the right along v = 0.5.
-    const f = new LiquifyField(GW, GH, W, H);
+    const f = new LiquifyField(W, H);
     f.apply(push([[0.4, 0.5], [0.45, 0.5]]));
     // At the end point the output samples back where the drag started, so
     // the content from 0.4 now shows at 0.45.
@@ -49,9 +58,9 @@ describe("liquify field", () => {
   });
 
   it("bloat samples toward the centre and pinch away from it", () => {
-    const b = new LiquifyField(GW, GH, W, H);
+    const b = new LiquifyField(W, H);
     b.apply({ mode: "bloat", points: [[0.5, 0.5]], radius: 0.1, strength: 1 });
-    const p = new LiquifyField(GW, GH, W, H);
+    const p = new LiquifyField(W, H);
     p.apply({ mode: "pinch", points: [[0.5, 0.5]], radius: 0.1, strength: 1 });
     // Right of centre: bloat reads further left (magnifies), pinch further right.
     expect(at(b, 0.53, 0.5)[0]).toBeLessThan(0);
@@ -59,7 +68,7 @@ describe("liquify field", () => {
   });
 
   it("restore takes a warp back toward none", () => {
-    const f = new LiquifyField(GW, GH, W, H);
+    const f = new LiquifyField(W, H);
     f.apply(push([[0.4, 0.5], [0.45, 0.5]]));
     const before = Math.abs(at(f, 0.45, 0.5)[0]);
     // Held in place for about a second and a half: one dab per repeated point.

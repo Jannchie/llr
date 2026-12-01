@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { P3_SUPPORTED, PipelineRenderer, parseDcpTables, type EditParams, type ProfileCurve, type ViewWindow } from "./rendering/pipeline-renderer";
 import { sonyChromaNrSlider } from "./rendering/sony-denoise";
 import { parseCameraMatch } from "./rendering/camera-match";
@@ -43,7 +43,7 @@ import { useHistory } from "./composables/useHistory";
 import { useToneCurve } from "./composables/useToneCurve";
 import { useCropEditor } from "./composables/useCropEditor";
 import {
-  DRO_AUTO, LOOK_SCALE, defaultDenoise, defaultGrading, defaultRecipe, defaultSnapshot, normalizeSnapshot,
+  DRO_AUTO, LOOK_SCALE, defaultDenoise, defaultGrading, defaultRecipe, defaultSnapshot, normalizeSnapshot, sameSnapshot,
   type BypassKey, type DenoiseState, type GroupTitle, type NormalizedSnapshot, type ProfileId, type Recipe, type RecipeKey, type Snapshot,
 } from "./snapshot";
 import { useMaskEditor } from "./composables/useMaskEditor";
@@ -621,6 +621,7 @@ function resetMasks(): void { masks.splice(0); selectedMask.value = null; }
 // (rendering/erase.ts); a change re-requests the decode, like denoise. The
 // brush size and the stroke overlay are view state.
 const erase = reactive<EraseStroke[]>([]);
+const ERASE_BRUSH_MIN = 4, ERASE_BRUSH_MAX = 200;
 const eraseBrush = ref(Number(localStorage.getItem("llr.eraseBrush")) || 24);
 watch(eraseBrush, v => localStorage.setItem("llr.eraseBrush", String(v)));
 // How far past the brush a new stroke's fill reaches and how softly it fades
@@ -710,9 +711,9 @@ function resetErase(): void { erase.splice(0); }
 // Brushed warps (rendering/liquify.ts): the renderer rebuilds a displacement
 // field from the strokes, so they are all the edit stores. The stroke under
 // the pointer is `liquifyLive`, drawn every frame but committed — one history
-// step — only when the pointer lets go. A laid stroke is never edited, so each
-// is markRaw: snapshots share them, the renderer compares them by identity,
-// and the deep edit watcher does not walk thousands of points per slider tick.
+// step — only when the pointer lets go. Strokes are frozen (liquify.ts):
+// snapshots share them, the renderer compares them by identity, and the
+// list is watched for strokes added or removed, not walked point by point.
 const liquify = reactive<LiquifyStroke[]>([]);
 const liquifyLive = shallowRef<LiquifyStroke | null>(null);
 const liquifyMode = ref<LiquifyMode>(
@@ -732,10 +733,12 @@ const liquifyStrength = computed({
   set: v => { liquifyStrengths[liquifyMode.value] = v; },
 });
 watch(liquifyStrengths, v => localStorage.setItem("llr.liquifyStrengths", JSON.stringify(v)), { deep: true });
-// [ and ] step the brush by about a seventh, as in Photoshop.
-function stepLiquifyBrush(dir: 1 | -1): void {
-  const next = Math.round(liquifyBrush.value * (dir > 0 ? 1.15 : 1 / 1.15));
-  liquifyBrush.value = clamp(next === liquifyBrush.value ? next + dir : next, LIQUIFY_BRUSH_MIN, LIQUIFY_BRUSH_MAX);
+// [ and ] step a brush by about a seventh, as in Photoshop: whichever one the
+// open panel paints with (activeBrushSize, below the brush editors).
+type BrushSize = { size: { value: number }; min: number; max: number };
+function stepBrush(b: BrushSize, dir: 1 | -1): void {
+  const next = Math.round(b.size.value * (dir > 0 ? 1.15 : 1 / 1.15));
+  b.size.value = clamp(next === b.size.value ? next + dir : next, b.min, b.max);
 }
 watch(liquifyMode, v => localStorage.setItem("llr.liquifyMode", v));
 watch(liquifyBrush, v => localStorage.setItem("llr.liquifyBrush", String(v)));
@@ -853,6 +856,7 @@ const activeBrushComp = computed(() => {
   const c = a ? masks.find(g => g.id === a.gid)?.components[a.idx] : undefined;
   return c && c.type === "brush" ? c : null;
 });
+const MASK_BRUSH_MIN = 2, MASK_BRUSH_MAX = 400;
 const brushSize = ref(Number(localStorage.getItem("llr.brushSize")) || 40);
 watch(brushSize, v => localStorage.setItem("llr.brushSize", String(v)));
 const brushFeather = ref(60);
@@ -888,7 +892,7 @@ const {
   holds: () => liquifyMode.value !== "push",
   onLive: (points, radius) => {
     if (liquify.length >= LIQUIFY_MAX_STROKES) return;
-    liquifyLive.value = markRaw(makeLiquifyStroke(liquifyMode.value, points, radius, liquifyStrength.value / 100));
+    liquifyLive.value = makeLiquifyStroke(liquifyMode.value, points, radius, liquifyStrength.value / 100);
   },
   onDragEnd: () => {
     const s = liquifyLive.value;
@@ -902,6 +906,13 @@ const {
     flushPendingHistory();
   },
 });
+
+function activeBrushSize(): BrushSize | null {
+  if (editTab.value === "liquify") return { size: liquifyBrush, min: LIQUIFY_BRUSH_MIN, max: LIQUIFY_BRUSH_MAX };
+  if (editTab.value === "erase") return { size: eraseBrush, min: ERASE_BRUSH_MIN, max: ERASE_BRUSH_MAX };
+  if (editTab.value === "masks" && activeBrushComp.value) return { size: brushSize, min: MASK_BRUSH_MIN, max: MASK_BRUSH_MAX };
+  return null;
+}
 
 // The lens blur's focus point: picked on the image, kept in source-norm like a
 // light's aim point (useFocusPicker), so it stays on its subject through a crop.
@@ -1072,10 +1083,7 @@ const {
   apply: (s) => applySnapshot(s),
   suspended: () => isRestoring,
   onCommitted: () => { schedulePersist(); schedulePreview(); },
-  // Liquify strokes by identity: serialising thousands of points twice per
-  // commit is what this would otherwise cost.
-  equal: (a, b) => sameLiquify(a.liquify ?? [], b.liquify ?? [])
-    && JSON.stringify({ ...a, liquify: undefined }) === JSON.stringify({ ...b, liquify: undefined }),
+  equal: sameSnapshot,
 });
 
 function captureSnapshot(): NormalizedSnapshot {
@@ -1131,7 +1139,7 @@ function setEditState(stored: Snapshot): void {
   if (selectedMask.value && !masks.some(g => g.id === selectedMask.value)) selectedMask.value = null;
   erase.splice(0, erase.length, ...s.erase);
   liquifyLive.value = null;
-  liquify.splice(0, liquify.length, ...s.liquify.map(markRaw));
+  liquify.splice(0, liquify.length, ...s.liquify);
   {
     // In place: the editor holds the lights array itself.
     const r = s.relight;
@@ -2373,10 +2381,11 @@ function onKeyDown(e: KeyboardEvent): void {
     if (cropMode.value && e.key === "o") { e.preventDefault(); cycleCropGuide(); return; }
   }
 
-  // Liquify: [ and ] resize the brush.
-  if (!inEditableText && editTab.value === "liquify" && libraryView.value === "develop" && !cropMode.value
+  // [ and ] resize whichever brush the open panel paints with.
+  if (!inEditableText && libraryView.value === "develop" && !cropMode.value
     && (e.key === "[" || e.key === "]") && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    e.preventDefault(); stepLiquifyBrush(e.key === "]" ? 1 : -1); return;
+    const b = activeBrushSize();
+    if (b) { e.preventDefault(); stepBrush(b, e.key === "]" ? 1 : -1); return; }
   }
 
   // Erase: Enter fills what the draft has brushed, Esc drops it.
@@ -2444,12 +2453,16 @@ watch(showOriginal, () => {
 // second deep watcher over the same objects would re-traverse them on every
 // slider input for no benefit (history/persist scheduling self-guards on
 // isRestoring and is debounced).
-watch([recipe, hslHue, hslSat, hslLum, grading, masks, liquify, relight, () => [...bypass]], () => {
+function onDrawnEdit(): void {
   if (!isRestoring) scheduleWebGLDraw();
   scheduleHistoryCommit();
   schedulePersist();
   schedulePreview();
-}, { deep: true });
+}
+watch([recipe, hslHue, hslSat, hslLum, grading, masks, relight, () => [...bypass]], onDrawnEdit, { deep: true });
+// Strokes are frozen: a new list is the only change there is, so a shallow
+// copy is all the watcher needs to compare.
+watch(() => liquify.slice(), onDrawnEdit);
 // The switches that reach something other than a draw parameter: the curve
 // LUT bake (the tone group's Basic terms rebake on their own, drawWebGL
 // compares them per frame) and the output geometry.
@@ -4752,7 +4765,7 @@ const vWheelAdjust = {
           {{ eraseMode === 'heal' ? t('erase.healHint') : eraseNotice ?? t('erase.hint') }}</p>
         <progress v-if="eraseDownloading" class="erase-progress" :value="eraseStatus?.received ?? 0" :max="eraseStatus?.total || 1" />
         <button v-if="eraseStatus?.reason === 'models-missing' && eraseStatus.detail" class="ghost" type="button" @click="refreshEraseStatus(true)">{{ t('erase.retryDownload') }}</button>
-        <SliderRow v-model="eraseBrush" :label="t('erase.brush')" :min="4" :max="200" :reset-value="24" />
+        <SliderRow v-model="eraseBrush" :label="t('erase.brush')" :min="ERASE_BRUSH_MIN" :max="ERASE_BRUSH_MAX" :reset-value="24" />
         <SliderRow v-model="eraseGrow" :label="t('erase.grow')" :min="0" :max="100" :reset-value="15" />
         <SliderRow v-model="eraseFeather" :label="t('erase.feather')" :min="0" :max="100" :reset-value="35" />
         <!-- The fill being brushed: its strokes so far, and the button that runs it. -->
@@ -4802,10 +4815,10 @@ const vWheelAdjust = {
           <button v-for="m in LIQUIFY_MODES" :key="m" type="button"
             :class="['curve-tab', { active: liquifyMode === m }]" @click="liquifyMode = m">{{ t(`liquify.${m}`) }}</button>
         </div>
-        <SliderRow v-model="liquifyBrush" :label="t('liquify.size')" :min="LIQUIFY_BRUSH_MIN" :max="LIQUIFY_BRUSH_MAX" :reset-value="LIQUIFY_BRUSH_DEFAULT" />
+        <SliderRow v-model="liquifyBrush" :label="t('erase.brush')" :min="LIQUIFY_BRUSH_MIN" :max="LIQUIFY_BRUSH_MAX" :reset-value="LIQUIFY_BRUSH_DEFAULT" />
         <SliderRow v-model="liquifyStrength" :label="t('liquify.strength')" :min="1" :max="100" :reset-value="LIQUIFY_STRENGTH_DEFAULT[liquifyMode]" />
         <div class="erase-draft">
-          <span class="erase-draft-count">{{ t('liquify.count', { n: liquify.length }) }}</span>
+          <span class="erase-draft-count">{{ t('brush.count', { n: liquify.length }) }}</span>
           <button class="ghost" type="button" :disabled="!liquify.length" @click="undoLiquifyStroke">{{ t('liquify.undoStroke') }}</button>
         </div>
       </section>
@@ -4932,7 +4945,7 @@ const vWheelAdjust = {
                 </div>
                 <p class="control-note">{{ t('brush.count', { n: c.strokes.length }) }}</p>
                 <template v-if="activeBrush?.gid === g.id && activeBrush?.idx === i">
-                  <SliderRow v-model="brushSize" :label="t('brush.size')" :min="2" :max="400" :reset-value="40" />
+                  <SliderRow v-model="brushSize" :label="t('brush.size')" :min="MASK_BRUSH_MIN" :max="MASK_BRUSH_MAX" :reset-value="40" />
                   <SliderRow v-model="brushFeather" :label="t('brush.feather')" :min="0" :max="100" :reset-value="60" />
                   <SliderRow v-model="brushFlow" :label="t('brush.flow')" :min="5" :max="100" :reset-value="100" />
                 </template>

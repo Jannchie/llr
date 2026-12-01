@@ -7,7 +7,7 @@ import { DEFAULT_ASPECT } from "./composables/useCropEditor";
 import { cloneCrop, defaultCrop, type CropState } from "./rendering/crop";
 import { defaultToneCurve, normalizeToneCurve, type ToneCurve } from "./rendering/curve";
 import { cloneErase, type EraseStroke } from "./rendering/erase";
-import { normalizeLiquify, type LiquifyStroke } from "./rendering/liquify";
+import { normalizeLiquify, sameLiquify, type LiquifyStroke } from "./rendering/liquify";
 import { cloneMasks, defaultAdjust, type MaskGroup } from "./rendering/masks";
 import { cloneRelight, defaultRelight, type RelightState } from "./rendering/relight";
 
@@ -175,6 +175,16 @@ export function defaultSnapshot(name?: string): NormalizedSnapshot {
     relight: defaultRelight(),
     bypass: [],
   };
+}
+
+/**
+ * Whether two snapshots are the same edit. Liquify strokes compare by
+ * identity first (they are immutable and shared between snapshots); the rest
+ * is small enough to compare as JSON.
+ */
+export function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
+  return sameLiquify(a.liquify ?? [], b.liquify ?? [])
+    && JSON.stringify({ ...a, liquify: undefined }) === JSON.stringify({ ...b, liquify: undefined });
 }
 
 /**

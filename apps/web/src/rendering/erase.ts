@@ -13,7 +13,7 @@
  * covered recorded pixels around lensUV(p).
  */
 
-import { imageNormToTexcoord, sourceNormToImageNorm, type CropState } from "./crop";
+import { imageNormToSourceNorm, sourceNormToImageNorm, type CropState } from "./crop";
 import { LENS_IDENTITY, lensCaFillScale, lensFillScale, lensInterp } from "./lens";
 
 /** One polyline in source-norm coordinates, radius in units of the frame's long edge. */
@@ -96,12 +96,6 @@ export function lensInverse(w: LensWarp, u: number, v: number): [number, number]
     pv = 0.5 + (v - 0.5) / k;
   }
   return [pu, pv];
-}
-
-/** Oriented image-norm (the view's space, before perspective) -> source-norm. */
-export function imageNormToSourceNorm(ix: number, iy: number, c: CropState): [number, number] {
-  const [su, t] = imageNormToTexcoord(ix, iy, c);
-  return [su, 1 - t];
 }
 
 /** View point (image-norm) -> stored stroke point (recorded source-norm). */

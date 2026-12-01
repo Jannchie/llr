@@ -1,6 +1,5 @@
 import { computed, ref, type Ref } from "vue";
-import { cropOutputRect, imageDims, outFrameToImagePx, type CropState } from "../rendering/crop";
-import { imageNormToSourceNorm } from "../rendering/erase";
+import { cropOutputRect, imageDims, imageNormToSourceNorm, outFrameToImagePx, type CropState } from "../rendering/crop";
 import { LIQUIFY_HALF_RADIUS, LIQUIFY_MAX_POINTS } from "../rendering/liquify";
 
 // How often a brush held still dabs again (bloat, pinch, restore).

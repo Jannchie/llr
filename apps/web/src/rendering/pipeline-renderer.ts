@@ -627,9 +627,10 @@ export class PipelineRenderer {
   private auxDummy: WebGLTexture | null = null;
   private auxCopyProg: WebGLProgram | null = null;
   private shadowReady = false;
-  // Mask layers handed over from outside (AI mattes, rasterised brushes), kept
-  // so a remade aux array (another size) can be refilled without asking again.
-  // RGBA8 rows top-down (masks), or RG float rows bottom-up (the liquify field).
+  // What each aux layer was last filled from — the masks handed over from
+  // outside (AI mattes, rasterised brushes, RGBA8 rows top-down) and the
+  // liquify field built here (RG float rows bottom-up) — kept so a remade aux
+  // array (another size) can be refilled without asking again.
   private auxLayerData = new Map<number, { data: Uint8Array | Float32Array; w: number; h: number }>();
   private relightShadowProg: WebGLProgram | null = null;
   private relightBlurProg: WebGLProgram | null = null;
@@ -647,12 +648,12 @@ export class PipelineRenderer {
   private finishProg: WebGLProgram | null = null;
   private finishTargets = new Map<string, RenderTarget>();
   private texWidth = 0;
+  private texHeight = 0;
   // This image's liquify field (liquify.ts), and the revision last written
   // into its aux layer.
   private liquify: LiquifyBuilder | null = null;
   private liquifyRev = -1;
   private liquifyActive = false;
-  private texHeight = 0;
   // Output (canvas / render) dimensions — equal to the texture dims for an
   // un-cropped frame, but the crop box / straighten bbox otherwise.
   private outWidth = 0;

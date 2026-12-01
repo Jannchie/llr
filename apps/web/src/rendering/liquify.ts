@@ -51,45 +51,53 @@ const RESTORE_RATE = 0.12;
 /** Where the falloff (1 - t)^2, t = (d/r)^2, is at half: d = r * this. */
 export const LIQUIFY_HALF_RADIUS = Math.sqrt(1 - Math.SQRT1_2);
 
-export const cloneLiquify = (strokes: readonly LiquifyStroke[]): LiquifyStroke[] =>
-  strokes.map(s => ({ mode: s.mode, radius: s.radius, strength: s.strength, points: s.points.map(([u, v]) => [u, v] as [number, number]) }));
-
 const MAX_RADIUS = 0.5;
 // 1e-5 of the long edge is under a tenth of a pixel on any sensor, and halves
 // what a stroke costs in the stored edit.
 const q = (x: number): number => Math.round(x * 1e5) / 1e5;
 
+// Every stroke this module made or checked: frozen, and within every limit.
+// Frozen is what keeps the immutability promise above, and Vue leaves frozen
+// objects unproxied, so the renderer and the history compare them by identity.
+const known = new WeakSet<LiquifyStroke>();
+
+function seal(s: LiquifyStroke): LiquifyStroke {
+  for (const p of s.points) Object.freeze(p);
+  Object.freeze(s.points);
+  known.add(Object.freeze(s));
+  return s;
+}
+
 /** A stroke within every limit: what the brush lays and what a stored edit
  * is read back as. Points are rounded, so the live stroke and the one stored
  * are the same numbers. */
 export function makeLiquifyStroke(mode: LiquifyMode, points: readonly (readonly [number, number])[], radius: number, strength: number): LiquifyStroke {
-  return {
+  return seal({
     mode,
     points: points.slice(0, LIQUIFY_MAX_POINTS).map(([u, v]) => [q(u), q(v)] as [number, number]),
     radius: Math.min(Math.max(radius, 1e-4), MAX_RADIUS),
     strength: Math.min(Math.max(strength, 0), 1),
-  };
+  });
 }
 
-const withinLimits = (s: LiquifyStroke): boolean =>
-  LIQUIFY_MODES.includes(s.mode) && Array.isArray(s.points) && s.points.length > 0 && s.points.length <= LIQUIFY_MAX_POINTS
-  && s.points.every(p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]))
-  && s.radius > 0 && s.radius <= MAX_RADIUS && s.strength >= 0 && s.strength <= 1;
+const finitePoint = (p: unknown): p is [number, number] =>
+  Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]);
 
 /**
- * A stored stroke list, read back. Strokes are immutable, so a valid one is
- * passed through as the same object — undo and the history hover then hand
- * the renderer strokes it already knows by identity; anything out of bounds
- * is rebuilt within them, and anything unreadable dropped.
+ * A stored stroke list, read back. A stroke this module already knows is
+ * passed through as the same object, unchecked — undo and the history hover
+ * then cost nothing per point; a new one within every limit is sealed as it
+ * is, one out of bounds rebuilt within them, and one unreadable dropped.
  */
 export function normalizeLiquify(stored: readonly LiquifyStroke[]): LiquifyStroke[] {
   return stored.slice(0, LIQUIFY_MAX_STROKES).flatMap(s => {
-    if (!s || typeof s !== "object") return [];
-    if (withinLimits(s)) return [s];
-    if (!LIQUIFY_MODES.includes(s.mode) || !Array.isArray(s.points)) return [];
-    const pts = s.points.filter(p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
-    return pts.length && Number.isFinite(s.radius) && Number.isFinite(s.strength)
-      ? [makeLiquifyStroke(s.mode, pts, s.radius, s.strength)] : [];
+    if (known.has(s)) return [s];
+    if (!s || typeof s !== "object" || !LIQUIFY_MODES.includes(s.mode) || !Array.isArray(s.points)) return [];
+    const pts = s.points.filter(finitePoint);
+    if (!pts.length || !Number.isFinite(s.radius) || !Number.isFinite(s.strength)) return [];
+    const inLimits = pts.length === s.points.length && pts.length <= LIQUIFY_MAX_POINTS
+      && s.radius > 0 && s.radius <= MAX_RADIUS && s.strength >= 0 && s.strength <= 1;
+    return [inLimits ? seal(s) : makeLiquifyStroke(s.mode, pts, s.radius, s.strength)];
   });
 }
 
@@ -97,30 +105,28 @@ export function normalizeLiquify(stored: readonly LiquifyStroke[]): LiquifyStrok
 export const sameLiquify = (a: readonly LiquifyStroke[], b: readonly LiquifyStroke[]): boolean =>
   a.length === b.length && a.every((s, i) => sameStroke(s, b[i]!));
 
-export function liquifyGridDims(texW: number, texH: number): [number, number] {
-  const L = Math.max(texW, texH, 1);
-  return [Math.max(2, Math.round((LIQUIFY_GRID * texW) / L)), Math.max(2, Math.round((LIQUIFY_GRID * texH) / L))];
-}
-
 const enum Kind { Push, Scale, Restore }
 
-/** A displacement field D, in texcoord units, two floats per cell, rows y up. */
+/** A displacement field D for a texW x texH frame, in texcoord units, two
+ * floats per cell, rows y up, LIQUIFY_GRID cells on the long edge. */
 export class LiquifyField {
+  readonly w: number;
+  readonly h: number;
   readonly data: Float32Array;
   private scratch: Float32Array;
   // Cell -> long-edge units, per axis: distances are isotropic in the frame.
   private readonly ax: number;
   private readonly ay: number;
 
-  constructor(readonly w: number, readonly h: number, texW: number, texH: number) {
-    this.data = new Float32Array(w * h * 2);
-    this.scratch = new Float32Array(w * h * 2);
+  constructor(texW: number, texH: number) {
     const L = Math.max(texW, texH, 1);
     this.ax = texW / L;
     this.ay = texH / L;
+    this.w = Math.max(2, Math.round(LIQUIFY_GRID * this.ax));
+    this.h = Math.max(2, Math.round(LIQUIFY_GRID * this.ay));
+    this.data = new Float32Array(this.w * this.h * 2);
+    this.scratch = new Float32Array(this.w * this.h * 2);
   }
-
-  copyFrom(data: Float32Array): void { this.data.set(data); }
 
   /**
    * One stamp centred at texcoord (cu, cv), radius r (long-edge units), weight
@@ -193,8 +199,8 @@ export class LiquifyField {
 
   /** Apply points [from, to) of a stroke; `from` > 0 continues one applied up to there. */
   apply(s: LiquifyStroke, from = 0, to = s.points.length): void {
-    const r = Math.max(1e-4, s.radius);
-    const k = Math.min(1, Math.max(0, s.strength));
+    // Within limits by construction (makeLiquifyStroke / normalizeLiquify).
+    const r = s.radius, k = s.strength;
     if (k <= 0) return;
     const pts = s.points;
     if (s.mode === "push") {
@@ -232,7 +238,8 @@ const RECENT_KEPT = 4;
 const CHECKPOINT_EVERY = 8;
 const SPARSE_KEPT = 8;
 
-type Checkpoint = { strokes: readonly LiquifyStroke[]; data: Float32Array; sparse: boolean };
+type Checkpoint = { strokes: readonly LiquifyStroke[]; data: Float32Array };
+const isSparse = (c: Checkpoint): boolean => c.strokes.length % CHECKPOINT_EVERY === 0;
 
 /**
  * The field for a list of strokes on one frame shape, rebuilt incrementally.
@@ -254,13 +261,14 @@ export class LiquifyBuilder {
   private readonly field: LiquifyField;         // base + the tail stroke
   private applied: LiquifyStroke[] = [];        // the strokes in `base`
   private checkpoints: Checkpoint[] = [];       // most recently used last
-  private tail: { s: LiquifyStroke; n: number } | null = null; // in `field`, n points
+  // The stroke in `field` past `base`. A stroke never grows in place — the
+  // live one is a new object per point — so all of its points are applied.
+  private tail: LiquifyStroke | null = null;
   private rev = 0;
 
   constructor(texW: number, texH: number) {
-    const [gw, gh] = liquifyGridDims(texW, texH);
-    this.base = new LiquifyField(gw, gh, texW, texH);
-    this.field = new LiquifyField(gw, gh, texW, texH);
+    this.base = new LiquifyField(texW, texH);
+    this.field = new LiquifyField(texW, texH);
   }
 
   /** The field for a non-empty `strokes`, and its revision. */
@@ -279,8 +287,8 @@ export class LiquifyBuilder {
     // The finished tail is the next head stroke: its field becomes the base
     // (no new data — the field already held it).
     const t = this.tail;
-    if (t && keep === this.applied.length && keep === headLen - 1 && sameStroke(t.s, strokes[keep]!)) {
-      base.copyFrom(field.data);
+    if (t && keep === this.applied.length && keep === headLen - 1 && sameStroke(t, strokes[keep]!)) {
+      base.data.set(field.data);
       this.push(strokes[keep]!);
       keep++;
     }
@@ -289,30 +297,28 @@ export class LiquifyBuilder {
     // wrong: start from the longest checkpoint the head begins with.
     const cp = this.bestCheckpoint(strokes, headLen);
     const cpLen = cp?.strokes.length ?? 0;
+    let rebased = false;
     if (keep < this.applied.length || cpLen > keep) {
-      if (cp) base.copyFrom(cp.data); else base.data.fill(0);
+      if (cp) base.data.set(cp.data); else base.data.fill(0);
       this.applied = strokes.slice(0, cpLen);
-      this.tail = null;
-      this.rev++;
+      rebased = true;
     }
-    if (this.applied.length < headLen) {
-      for (let i = this.applied.length; i < headLen; i++) {
-        base.apply(strokes[i]!);
-        this.push(strokes[i]!);
-      }
-      this.tail = null;
-      this.rev++;
+    for (let i = this.applied.length; i < headLen; i++) {
+      base.apply(strokes[i]!);
+      this.push(strokes[i]!);
+      rebased = true;
     }
 
-    const tl = this.tail;
-    if (tl && tl.n <= last.points.length && sameStroke(tl.s, last, tl.n)) {
-      if (tl.n < last.points.length) { field.apply(last, tl.n); this.rev++; }
+    const tl = rebased ? null : this.tail;
+    const n = tl?.points.length ?? 0;
+    if (tl && sameStroke(tl, last, n)) {
+      if (n < last.points.length) { field.apply(last, n); this.rev++; }
     } else {
-      field.copyFrom(base.data);
+      field.data.set(base.data);
       field.apply(last);
       this.rev++;
     }
-    this.tail = { s: last, n: last.points.length };
+    this.tail = last;
     return { field, rev: this.rev };
   }
 
@@ -334,10 +340,11 @@ export class LiquifyBuilder {
     // Already held (the same strokes, reached again): just mark it used.
     const have = this.checkpoints.find(c => c.strokes.length === n && c.strokes.every((x, i) => x === this.applied[i]));
     if (have) { this.touch(have); return; }
-    const sparse = n % CHECKPOINT_EVERY === 0;
-    this.checkpoints.push({ strokes: this.applied.slice(), data: this.base.data.slice(), sparse });
+    const c: Checkpoint = { strokes: this.applied.slice(), data: this.base.data.slice() };
+    this.checkpoints.push(c);
     // Least recently used first: drop the oldest of the kind that is over.
-    const ofKind = this.checkpoints.filter(c => c.sparse === sparse);
+    const sparse = isSparse(c);
+    const ofKind = this.checkpoints.filter(x => isSparse(x) === sparse);
     if (ofKind.length > (sparse ? SPARSE_KEPT : RECENT_KEPT)) this.checkpoints.splice(this.checkpoints.indexOf(ofKind[0]!), 1);
   }
 
