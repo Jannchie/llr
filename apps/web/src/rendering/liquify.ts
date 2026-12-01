@@ -1,0 +1,294 @@
+/**
+ * Liquify: brushed geometric warps, as a displacement field the main pass
+ * applies to its sampling position before anything else reads it.
+ *
+ * The shader's chain is displayed point -> u_texXform (crop) -> v_texCoord ->
+ * + liquify field -> lensUV -> recorded pixel. The field lives in v_texCoord's
+ * space (the lens-corrected source frame), so a warp stays on its subject
+ * through any later crop, rotation or flip, and everything downstream of the
+ * fetch — masks, lens blur, relight, erase fills — moves with the pixels it
+ * warped.
+ *
+ * A stroke is stored, not the field: the field is rebuilt from the strokes at a
+ * fixed resolution per frame shape, so a preview and its export compute the
+ * same warp. Each stamp composes onto the field so far (backward mapping): the
+ * output point p samples F(p) = p + D(p), and a stamp that wants to sample q(p)
+ * instead sets F'(p) = F(q(p)). Strokes are in source-norm (y down) like erase
+ * strokes; the field rows are texcoord (y up), as the shader reads them.
+ */
+
+export const LIQUIFY_MODES = ["push", "bloat", "pinch", "restore"] as const;
+export type LiquifyMode = typeof LIQUIFY_MODES[number];
+
+/** A laid stroke is never edited, only added, removed or replaced, so the
+ * edit state shares stroke objects between snapshots and compares them by
+ * identity first (sameStroke). */
+export type LiquifyStroke = {
+  mode: LiquifyMode;
+  // Source-norm, y down, lens-corrected frame. For bloat/pinch/restore a
+  // point repeated in place is one more dab there — how holding the brush
+  // still keeps working (useLiquifyEditor's hold timer).
+  points: [number, number][];
+  radius: number;             // in units of the frame's long edge
+  strength: number;           // 0..1
+};
+
+export const LIQUIFY_MAX_STROKES = 256;
+export const LIQUIFY_MAX_POINTS = 2048;
+/** The field's long edge in cells. The falloff is smooth, so the shader's
+ * bilinear read of a coarse field is a smooth warp at any output size. */
+const LIQUIFY_GRID = 512;
+
+// Stamp spacing as a fraction of the radius. A push moves the content by one
+// step per stamp, and a step well under the radius cannot fold the field.
+const PUSH_STEP = 0.08;
+const DAB_STEP = 0.25;
+// Per dab at full strength: how far bloat/pinch scale toward/away from the
+// centre, and how much of the warp restore takes back. Small, because holding
+// the brush dabs ~25 times a second.
+const DAB_RATE = 0.04;
+const RESTORE_RATE = 0.12;
+/** Where the falloff (1 - t)^2, t = (d/r)^2, is at half: d = r * this. */
+export const LIQUIFY_HALF_RADIUS = Math.sqrt(1 - Math.SQRT1_2);
+
+export const cloneLiquify = (strokes: readonly LiquifyStroke[]): LiquifyStroke[] =>
+  strokes.map(s => ({ mode: s.mode, radius: s.radius, strength: s.strength, points: s.points.map(([u, v]) => [u, v] as [number, number]) }));
+
+/** Whether two stroke lists hold the same strokes. */
+export const sameLiquify = (a: readonly LiquifyStroke[], b: readonly LiquifyStroke[]): boolean =>
+  a.length === b.length && a.every((s, i) => sameStroke(s, b[i]!));
+
+export function liquifyGridDims(texW: number, texH: number): [number, number] {
+  const L = Math.max(texW, texH, 1);
+  return [Math.max(2, Math.round((LIQUIFY_GRID * texW) / L)), Math.max(2, Math.round((LIQUIFY_GRID * texH) / L))];
+}
+
+const enum Kind { Push, Scale, Restore }
+
+/** A displacement field D, in texcoord units, two floats per cell, rows y up. */
+export class LiquifyField {
+  readonly data: Float32Array;
+  private scratch: Float32Array;
+  // Cell -> long-edge units, per axis: distances are isotropic in the frame.
+  private readonly ax: number;
+  private readonly ay: number;
+
+  constructor(readonly w: number, readonly h: number, texW: number, texH: number) {
+    this.data = new Float32Array(w * h * 2);
+    this.scratch = new Float32Array(w * h * 2);
+    const L = Math.max(texW, texH, 1);
+    this.ax = texW / L;
+    this.ay = texH / L;
+  }
+
+  copyFrom(data: Float32Array): void { this.data.set(data); }
+
+  /**
+   * One stamp centred at texcoord (cu, cv), radius r (long-edge units), weight
+   * wgt = (1 - t)^2 inside. Push resamples D at p - wgt*(a, b); scale at
+   * c + (p - c)(1 - a*wgt); restore keeps (1 - a*wgt) of D. The remapped reads
+   * use the field as it was before the stamp (bilinear over cell centres,
+   * clamped at the border — the shader's own read), so only the stamp's box
+   * plus the margin a remap may reach is copied first. No allocation: this runs
+   * thousands of times per stroke.
+   */
+  private stamp(kind: Kind, cu: number, cv: number, r: number, a: number, b: number): void {
+    const { w, h, ax, ay, data } = this;
+    const ru = r / ax, rv = r / ay;
+    const x0 = Math.max(0, Math.floor((cu - ru) * w)), x1 = Math.min(w - 1, Math.ceil((cu + ru) * w));
+    const y0 = Math.max(0, Math.floor((cv - rv) * h)), y1 = Math.min(h - 1, Math.ceil((cv + rv) * h));
+    if (x1 < x0 || y1 < y0) return;
+    const src = this.scratch;
+    if (kind !== Kind.Restore) {
+      // Push reaches |(a, b)| past the box, scale |a| of the radius.
+      const reachU = kind === Kind.Push ? Math.abs(a) : Math.abs(a) * ru;
+      const reachV = kind === Kind.Push ? Math.abs(b) : Math.abs(a) * rv;
+      const mx = Math.ceil(reachU * w) + 2, my = Math.ceil(reachV * h) + 2;
+      const cx0 = Math.max(0, x0 - mx), cx1 = Math.min(w - 1, x1 + mx);
+      const cy0 = Math.max(0, y0 - my), cy1 = Math.min(h - 1, y1 + my);
+      for (let y = cy0; y <= cy1; y++) {
+        const o = 2 * (y * w + cx0);
+        src.set(data.subarray(o, o + 2 * (cx1 - cx0 + 1)), o);
+      }
+    }
+    const inv = 1 / (r * r);
+    for (let y = y0; y <= y1; y++) {
+      const v = (y + 0.5) / h;
+      const dy = (v - cv) * ay;
+      const dy2 = dy * dy * inv;
+      if (dy2 >= 1) continue;
+      let i = 2 * (y * w + x0);
+      for (let x = x0; x <= x1; x++, i += 2) {
+        const u = (x + 0.5) / w;
+        const dx = (u - cu) * ax;
+        const t = dx * dx * inv + dy2;
+        if (t >= 1) continue;
+        const wgt = (1 - t) * (1 - t);
+        if (kind === Kind.Restore) {
+          const f = 1 - a * wgt;
+          data[i] = data[i]! * f;
+          data[i + 1] = data[i + 1]! * f;
+          continue;
+        }
+        let qu: number, qv: number;
+        if (kind === Kind.Push) { qu = u - wgt * a; qv = v - wgt * b; }
+        else { const f = 1 - a * wgt; qu = cu + (u - cu) * f; qv = cv + (v - cv) * f; }
+        // Bilinear read of the pre-stamp field at (qu, qv).
+        let gx = qu * w - 0.5, gy = qv * h - 0.5;
+        gx = gx < 0 ? 0 : gx > w - 1 ? w - 1 : gx;
+        gy = gy < 0 ? 0 : gy > h - 1 ? h - 1 : gy;
+        let ix = gx | 0, iy = gy | 0;
+        if (ix > w - 2) ix = w - 2;
+        if (iy > h - 2) iy = h - 2;
+        const fx = gx - ix, fy = gy - iy;
+        const j00 = 2 * (iy * w + ix), j01 = j00 + 2 * w;
+        const top0 = src[j00]! + (src[j00 + 2]! - src[j00]!) * fx;
+        const bot0 = src[j01]! + (src[j01 + 2]! - src[j01]!) * fx;
+        const top1 = src[j00 + 1]! + (src[j00 + 3]! - src[j00 + 1]!) * fx;
+        const bot1 = src[j01 + 1]! + (src[j01 + 3]! - src[j01 + 1]!) * fx;
+        data[i] = qu + top0 + (bot0 - top0) * fy - u;
+        data[i + 1] = qv + top1 + (bot1 - top1) * fy - v;
+      }
+    }
+  }
+
+  /** Apply points [from, to) of a stroke; `from` > 0 continues one applied up to there. */
+  apply(s: LiquifyStroke, from = 0, to = s.points.length): void {
+    const r = Math.max(1e-4, s.radius);
+    const k = Math.min(1, Math.max(0, s.strength));
+    if (k <= 0) return;
+    const pts = s.points;
+    if (s.mode === "push") {
+      // Each segment in steps short against the radius; the content under the
+      // brush follows the step by `k` of its length.
+      for (let i = Math.max(1, from); i < to; i++) {
+        const au = pts[i - 1]![0], av = 1 - pts[i - 1]![1], bu = pts[i]![0], bv = 1 - pts[i]![1];
+        const len = Math.hypot((bu - au) * this.ax, (bv - av) * this.ay);
+        if (len === 0) continue;
+        const n = Math.ceil(len / (r * PUSH_STEP));
+        const du = ((bu - au) / n) * k, dv = ((bv - av) / n) * k;
+        for (let j = 1; j <= n; j++) this.stamp(Kind.Push, au + ((bu - au) * j) / n, av + ((bv - av) * j) / n, r, du, dv);
+      }
+      return;
+    }
+    // Dabs: one per point held in place, and along a moved segment a radius
+    // fraction apart.
+    const kind = s.mode === "restore" ? Kind.Restore : Kind.Scale;
+    const rate = s.mode === "restore" ? RESTORE_RATE * k : (s.mode === "bloat" ? 1 : -1) * DAB_RATE * k;
+    for (let i = from; i < to; i++) {
+      const bu = pts[i]![0], bv = 1 - pts[i]![1];
+      if (i === 0) { this.stamp(kind, bu, bv, r, rate, 0); continue; }
+      const au = pts[i - 1]![0], av = 1 - pts[i - 1]![1];
+      const len = Math.hypot((bu - au) * this.ax, (bv - av) * this.ay);
+      const n = Math.max(1, Math.ceil(len / (r * DAB_STEP)));
+      for (let j = 1; j <= n; j++) this.stamp(kind, au + ((bu - au) * j) / n, av + ((bv - av) * j) / n, r, rate, 0);
+    }
+  }
+}
+
+const CHECKPOINT_EVERY = 8;
+const CHECKPOINTS_KEPT = 8;
+
+/**
+ * The field for a list of strokes on one frame shape, rebuilt incrementally.
+ * Strokes compare by identity, then content (undo and a restored history hand
+ * back clones), and:
+ *
+ *   - the stroke under the pointer growing by a point applies that segment;
+ *   - a new stroke starting adopts the finished one's field as the base
+ *     instead of applying it a second time;
+ *   - a stroke list cut short (undo, a history jump) rewinds to the nearest
+ *     checkpoint — one every CHECKPOINT_EVERY strokes, the newest few kept —
+ *     and replays only what lies past it.
+ *
+ * `rev` moves only when the field's data did, so a caller uploads on change.
+ */
+export class LiquifyBuilder {
+  private readonly base: LiquifyField;          // every applied stroke
+  private readonly field: LiquifyField;         // base + the tail stroke
+  private applied: LiquifyStroke[] = [];        // the strokes in `base`
+  private checkpoints = new Map<number, Float32Array>(); // applied count -> base data
+  private tail: { s: LiquifyStroke; n: number } | null = null; // in `field`, n points
+  private rev = 0;
+
+  constructor(texW: number, texH: number) {
+    const [gw, gh] = liquifyGridDims(texW, texH);
+    this.base = new LiquifyField(gw, gh, texW, texH);
+    this.field = new LiquifyField(gw, gh, texW, texH);
+  }
+
+  /** The field for `strokes`, and its revision; null when there is no warp. */
+  update(strokes: readonly LiquifyStroke[]): { field: LiquifyField; rev: number } | null {
+    if (!strokes.length) return null;
+    const { base, field } = this;
+    const headLen = strokes.length - 1, last = strokes[headLen]!;
+
+    // How much of `applied` the head keeps. An equal clone (undo, a restored
+    // history) takes the original's place, so the next frame matches it by
+    // identity instead of point by point.
+    let keep = 0;
+    while (keep < this.applied.length && keep < headLen && sameStroke(this.applied[keep]!, strokes[keep]!)) {
+      this.applied[keep] = strokes[keep]!;
+      keep++;
+    }
+
+    // The finished tail is the next head stroke: its field becomes the base
+    // (no new data — the field already held it).
+    const t = this.tail;
+    if (t && keep === this.applied.length && keep === headLen - 1 && sameStroke(t.s, strokes[keep]!)) {
+      base.copyFrom(field.data);
+      this.push(strokes[keep]!);
+      keep++;
+      this.tail = null;
+    }
+
+    if (keep < this.applied.length) {
+      let at = 0;
+      for (const n of this.checkpoints.keys()) if (n <= keep && n > at) at = n;
+      if (at) base.copyFrom(this.checkpoints.get(at)!); else base.data.fill(0);
+      for (const n of [...this.checkpoints.keys()]) if (n > at) this.checkpoints.delete(n);
+      this.applied.length = at;
+      this.tail = null;
+      this.rev++;
+    }
+    for (let i = this.applied.length; i < headLen; i++) {
+      base.apply(strokes[i]!);
+      this.push(strokes[i]!);
+      this.tail = null;
+      this.rev++;
+    }
+
+    const tl = this.tail;
+    if (tl && tl.n <= last.points.length && sameStroke(tl.s, last, tl.n)) {
+      if (tl.n < last.points.length) { field.apply(last, tl.n); this.rev++; }
+    } else {
+      field.copyFrom(base.data);
+      field.apply(last);
+      this.rev++;
+    }
+    this.tail = { s: last, n: last.points.length };
+    return { field, rev: this.rev };
+  }
+
+  private push(s: LiquifyStroke): void {
+    this.applied.push(s);
+    const n = this.applied.length;
+    if (n % CHECKPOINT_EVERY) return;
+    this.checkpoints.set(n, this.base.data.slice());
+    if (this.checkpoints.size > CHECKPOINTS_KEPT) this.checkpoints.delete(Math.min(...this.checkpoints.keys()));
+  }
+}
+
+/** Same stroke settings, and the same first `n` points (all of them by default,
+ * which then must be all of `b`'s too). */
+function sameStroke(a: LiquifyStroke, b: LiquifyStroke, n?: number): boolean {
+  if (a === b) return true;
+  if (a.mode !== b.mode || a.radius !== b.radius || a.strength !== b.strength) return false;
+  const len = n ?? a.points.length;
+  if (n === undefined && b.points.length !== len) return false;
+  if (a.points.length < len || b.points.length < len) return false;
+  for (let i = 0; i < len; i++) {
+    if (a.points[i]![0] !== b.points[i]![0] || a.points[i]![1] !== b.points[i]![1]) return false;
+  }
+  return true;
+}

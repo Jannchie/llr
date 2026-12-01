@@ -7,6 +7,7 @@ import { DEFAULT_ASPECT } from "./composables/useCropEditor";
 import { cloneCrop, defaultCrop, type CropState } from "./rendering/crop";
 import { defaultToneCurve, normalizeToneCurve, type ToneCurve } from "./rendering/curve";
 import { cloneErase, type EraseStroke } from "./rendering/erase";
+import { cloneLiquify, type LiquifyStroke } from "./rendering/liquify";
 import { cloneMasks, defaultAdjust, type MaskGroup } from "./rendering/masks";
 import { cloneRelight, defaultRelight, type RelightState } from "./rendering/relight";
 
@@ -128,6 +129,8 @@ export type Snapshot = {
   masks?: MaskGroup[];
   // Generative erase strokes (rendering/erase.ts); absent before erase existed.
   erase?: EraseStroke[];
+  // Liquify strokes (rendering/liquify.ts); absent before liquify existed.
+  liquify?: LiquifyStroke[];
   // Added lights (rendering/relight.ts); absent before relight existed.
   relight?: RelightState;
   // Panels switched off (see BypassKey); absent in older sessions, i.e. none.
@@ -168,6 +171,7 @@ export function defaultSnapshot(name?: string): NormalizedSnapshot {
     sonyCameraMatch: true,
     masks: [],
     erase: [],
+    liquify: [],
     relight: defaultRelight(),
     bypass: [],
   };
@@ -210,6 +214,7 @@ export function normalizeSnapshot(stored: Snapshot): NormalizedSnapshot {
     sonyCameraMatch: stored.sonyCameraMatch ?? false,
     masks: cloneMasks(stored.masks ?? []).map(g => ({ ...g, adjust: { ...defaultAdjust(), ...g.adjust } })),
     erase: cloneErase(stored.erase ?? []),
+    liquify: cloneLiquify(stored.liquify ?? []),
     relight: cloneRelight(stored.relight),
     bypass: [...(stored.bypass ?? [])],
   };

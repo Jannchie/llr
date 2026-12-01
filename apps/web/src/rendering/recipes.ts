@@ -9,7 +9,7 @@ import type { MaskGroup } from "./masks";
  * Some things never travel, whatever is ticked, because they are tied to
  * *where* things are in this particular frame: mask groups that select by
  * position (gradients, painted strokes), the lens blur's focus point, the
- * erase strokes. The relight rig and the crop are positional too, but a
+ * erase and liquify strokes. The relight rig and the crop are positional too, but a
  * series shot from one spot can share them, so they are sections that start
  * unticked.
  */

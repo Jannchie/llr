@@ -99,7 +99,7 @@ export function lensInverse(w: LensWarp, u: number, v: number): [number, number]
 }
 
 /** Oriented image-norm (the view's space, before perspective) -> source-norm. */
-function imageNormToSourceNorm(ix: number, iy: number, c: CropState): [number, number] {
+export function imageNormToSourceNorm(ix: number, iy: number, c: CropState): [number, number] {
   const [su, t] = imageNormToTexcoord(ix, iy, c);
   return [su, 1 - t];
 }

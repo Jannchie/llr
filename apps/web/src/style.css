@@ -3731,6 +3731,9 @@ input[type="range"]:focus::-moz-range-thumb {
   pointer-events: none;
 }
 
+/* Liquify: where the brush's falloff is at half — what a push mostly carries. */
+.liquify-falloff { stroke-width: 1; opacity: 0.55; }
+
 .erase-head { cursor: default; }
 .erase-name {
   display: flex;

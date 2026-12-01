@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { P3_SUPPORTED, PipelineRenderer, parseDcpTables, type EditParams, type ProfileCurve, type ViewWindow } from "./rendering/pipeline-renderer";
 import { sonyChromaNrSlider } from "./rendering/sony-denoise";
 import { parseCameraMatch } from "./rendering/camera-match";
@@ -48,6 +48,8 @@ import {
 } from "./snapshot";
 import { useMaskEditor } from "./composables/useMaskEditor";
 import { useEraseEditor } from "./composables/useEraseEditor";
+import { useLiquifyEditor } from "./composables/useLiquifyEditor";
+import { LIQUIFY_MAX_POINTS, LIQUIFY_MAX_STROKES, LIQUIFY_MODES, sameLiquify, type LiquifyMode, type LiquifyStroke } from "./rendering/liquify";
 import { useRelightEditor, useFocusPicker } from "./composables/useRelightEditor";
 import { useWorkerAnalysis } from "./composables/useWorkerAnalysis";
 import { useModelStatus } from "./composables/useModelStatus";
@@ -63,7 +65,7 @@ import ChatIcon, { type ChatIconName } from "./components/ChatIcon.vue";
 import { JIcon } from "@jannchie/icons-vue";
 import {
   IconArrowUp, IconArrowsLeftRight, IconAsterisk, IconAperture, IconBookmark, IconCamera, IconChevronRight,
-  IconCompare, IconContrast, IconCrop, IconDashedCircle, IconDownload, IconEraserSparkle, IconFlip, IconFlipVertical, IconGrid3x3, IconHistory,
+  IconCompare, IconContrast, IconCrop, IconHandGrab, IconDashedCircle, IconDownload, IconEraserSparkle, IconFlip, IconFlipVertical, IconGrid3x3, IconHistory,
   IconImage, IconLightbulb, IconCameraLens, IconCursorCrosshair, IconBrush, IconBandage, IconPalette, IconRedo, IconReset, IconRotate, IconRotateCcw, IconRuler, IconSettings, IconSliders, IconSparkle,
   IconStop, IconSun, IconUndo, IconX, IconBroom, IconCheck, IconClipboardPaste, IconCopy, IconFitToScreen, IconMinus, IconPlus,
   IconSortAscending, IconSortDescending, type Icon,
@@ -86,7 +88,7 @@ type SliderGroup = { title: GroupTitle; tab: EditTab; items: SliderSpec[]; needs
 // The rail shows one group at a time, picked from the icon strip along its
 // outer edge. Nine always-open panels stacked to 2400px — reaching the curve
 // meant scrolling two and a half screens past controls nobody was using.
-type EditTab = "light" | "color" | "masks" | "erase" | "relight" | "effects" | "recipes" | "detail" | "look" | "crop" | "assistant" | "history" | "settings";
+type EditTab = "light" | "color" | "masks" | "erase" | "liquify" | "relight" | "effects" | "recipes" | "detail" | "look" | "crop" | "assistant" | "history" | "settings";
 
 const groups: SliderGroup[] = [
   { title: "tone", tab: "light", items: [
@@ -703,6 +705,43 @@ function flushEraseParams(): void {
 }
 function resetErase(): void { erase.splice(0); }
 
+// ── Liquify ──
+//
+// Brushed warps (rendering/liquify.ts): the renderer rebuilds a displacement
+// field from the strokes, so they are all the edit stores. The stroke under
+// the pointer is `liquifyLive`, drawn every frame but committed — one history
+// step — only when the pointer lets go. A laid stroke is never edited, so each
+// is markRaw: snapshots share them, the renderer compares them by identity,
+// and the deep edit watcher does not walk thousands of points per slider tick.
+const liquify = reactive<LiquifyStroke[]>([]);
+const liquifyLive = shallowRef<LiquifyStroke | null>(null);
+const liquifyMode = ref<LiquifyMode>(
+  LIQUIFY_MODES.find(m => m === localStorage.getItem("llr.liquifyMode")) ?? "push");
+const liquifyBrush = ref(Number(localStorage.getItem("llr.liquifyBrush")) || 80);
+// Strength per tool: a push at full strength keeps the content under the
+// cursor, which is what a push should do by default; the dab tools work by
+// holding, so theirs is a rate.
+const LIQUIFY_STRENGTH_DEFAULT: Record<LiquifyMode, number> = { push: 100, bloat: 60, pinch: 60, restore: 60 };
+const liquifyStrengths = reactive<Record<LiquifyMode, number>>((() => {
+  try { return { ...LIQUIFY_STRENGTH_DEFAULT, ...JSON.parse(localStorage.getItem("llr.liquifyStrengths") ?? "{}") }; }
+  catch { return { ...LIQUIFY_STRENGTH_DEFAULT }; }
+})());
+const liquifyStrength = computed({
+  get: () => liquifyStrengths[liquifyMode.value],
+  set: v => { liquifyStrengths[liquifyMode.value] = v; },
+});
+watch(liquifyStrengths, v => localStorage.setItem("llr.liquifyStrengths", JSON.stringify(v)), { deep: true });
+// [ and ] step the brush by about a seventh, as in Photoshop.
+const LIQUIFY_BRUSH_MIN = 8, LIQUIFY_BRUSH_MAX = 400;
+function stepLiquifyBrush(dir: 1 | -1): void {
+  const next = Math.round(liquifyBrush.value * (dir > 0 ? 1.15 : 1 / 1.15));
+  liquifyBrush.value = Math.min(LIQUIFY_BRUSH_MAX, Math.max(LIQUIFY_BRUSH_MIN, next === liquifyBrush.value ? next + dir : next));
+}
+watch(liquifyMode, v => localStorage.setItem("llr.liquifyMode", v));
+watch(liquifyBrush, v => localStorage.setItem("llr.liquifyBrush", String(v)));
+function resetLiquify(): void { liquifyLive.value = null; liquify.splice(0); }
+function undoLiquifyStroke(): void { liquify.pop(); }
+
 // ── Relight (added lights) ──
 //
 // Point lights the shader adds to the scene-linear frame, shaded on normals and
@@ -837,6 +876,33 @@ const {
       points: points.slice(0, ERASE_MAX_POINTS), radius: Math.min(radius, 0.5),
       feather: brushFeather.value / 100, flow: brushFlow.value / 100, ...(brushErase.value ? { erase: true } : {}),
     });
+  },
+});
+
+const {
+  overlayRef: liquifyOverlayRef, viewBox: liquifyViewBox, cursor: liquifyCursor, cursorR: liquifyCursorR, innerR: liquifyInnerR,
+  onPointerDown: onLiquifyPointerDown, onPointerMove: onLiquifyPointerMove, onPointerUp: onLiquifyPointerUp,
+  onPointerLeave: onLiquifyPointerLeave,
+} = useLiquifyEditor({
+  crop, srcW, srcH, brush: liquifyBrush, ofPerScreen,
+  holds: () => liquifyMode.value !== "push",
+  onLive: (points, radius) => {
+    if (liquify.length >= LIQUIFY_MAX_STROKES) return;
+    liquifyLive.value = markRaw({
+      mode: liquifyMode.value, points: points.slice(0, LIQUIFY_MAX_POINTS),
+      radius: Math.min(radius, 0.5), strength: liquifyStrength.value / 100,
+    });
+  },
+  onDragEnd: () => {
+    const s = liquifyLive.value;
+    liquifyLive.value = null;
+    if (!s) return;
+    // The live stroke object itself: the renderer's field already holds it.
+    liquify.push(s);
+    // One stroke, one undo step, committed now rather than folded into the
+    // next stroke by the history debounce.
+    scheduleHistoryCommit();
+    flushPendingHistory();
   },
 });
 
@@ -1031,6 +1097,7 @@ function captureSnapshot(): NormalizedSnapshot {
     sonyCameraMatch: sonyCameraMatch.value,
     masks: cloneMasks(masks),
     erase: cloneErase(erase),
+    liquify: liquify.slice(),
     relight: cloneRelight(relight),
     bypass: [...bypass],
   };
@@ -1062,6 +1129,8 @@ function setEditState(stored: Snapshot): void {
   masks.splice(0, masks.length, ...s.masks);
   if (selectedMask.value && !masks.some(g => g.id === selectedMask.value)) selectedMask.value = null;
   erase.splice(0, erase.length, ...s.erase);
+  liquifyLive.value = null;
+  liquify.splice(0, liquify.length, ...s.liquify.map(markRaw));
   {
     // In place: the editor holds the lights array itself.
     const r = s.relight;
@@ -1112,6 +1181,7 @@ function describeStep(prev: Snapshot, next: Snapshot): string {
     || prev.sonyCameraMatch !== next.sonyCameraMatch) parts.push(t("panel.creativeLook"));
   if (!same(prev.masks ?? [], next.masks ?? [])) parts.push(t("panel.masks"));
   if (!same(prev.erase ?? [], next.erase ?? [])) parts.push(t("panel.erase"));
+  if (!sameLiquify(prev.liquify ?? [], next.liquify ?? [])) parts.push(t("panel.liquify"));
   if (!same(prev.relight ?? defaultRelight(), next.relight ?? defaultRelight())) parts.push(t("panel.relight"));
   if (!parts.length) return t("history.edit");
   return parts.length > 3 ? `${parts.slice(0, 3).join(", ")} +${parts.length - 3}` : parts.join(", ");
@@ -1356,6 +1426,7 @@ const EDIT_TABS: { key: EditTab; icon: Icon }[] = [
   { key: "color", icon: IconPalette },
   { key: "masks", icon: IconDashedCircle },
   { key: "erase", icon: IconEraserSparkle },
+  { key: "liquify", icon: IconHandGrab },
   { key: "relight", icon: IconLightbulb },
   { key: "effects", icon: IconCameraLens },
   { key: "detail", icon: IconAsterisk },
@@ -1408,6 +1479,7 @@ const tabEdited = computed<Record<EditTab, boolean>>(() => ({
   color: groups.some(g => g.tab === "color" && groupEdited(g)) || hslEdited.value || gradingEdited.value,
   masks: masks.length > 0,
   erase: erase.length > 0,
+  liquify: liquify.length > 0,
   relight: relightActive(relight),
   effects: groups.some(g => g.tab === "effects" && groupEdited(g)),
   recipes: false,
@@ -1770,6 +1842,7 @@ function buildPipelineParams(
   const lensCa = lensCorr?.caR && lensCorr.caB ? { lensCaR: lensCorr.caR, lensCaB: lensCorr.caB } : {};
   return {
     lensDist, lensVig, ...lensCa,
+    liquify: s ? s.liquify : liquifyLive.value ? [...liquify, liquifyLive.value] : liquify,
     exposure: r.exposure,
     saturation: 1 + r.saturation / 100,
     highlights: r.highlights / 100,
@@ -2299,6 +2372,12 @@ function onKeyDown(e: KeyboardEvent): void {
     if (cropMode.value && e.key === "o") { e.preventDefault(); cycleCropGuide(); return; }
   }
 
+  // Liquify: [ and ] resize the brush.
+  if (!inEditableText && editTab.value === "liquify" && libraryView.value === "develop" && !cropMode.value
+    && (e.key === "[" || e.key === "]") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault(); stepLiquifyBrush(e.key === "]" ? 1 : -1); return;
+  }
+
   // Erase: Enter fills what the draft has brushed, Esc drops it.
   if (!inEditableText && eraseDraft.value && editTab.value === "erase" && libraryView.value === "develop" && !cropMode.value) {
     if (e.key === "Enter") { e.preventDefault(); commitEraseDraft(); return; }
@@ -2364,7 +2443,7 @@ watch(showOriginal, () => {
 // second deep watcher over the same objects would re-traverse them on every
 // slider input for no benefit (history/persist scheduling self-guards on
 // isRestoring and is debounced).
-watch([recipe, hslHue, hslSat, hslLum, grading, masks, relight, () => [...bypass]], () => {
+watch([recipe, hslHue, hslSat, hslLum, grading, masks, liquify, relight, () => [...bypass]], () => {
   if (!isRestoring) scheduleWebGLDraw();
   scheduleHistoryCommit();
   schedulePersist();
@@ -2375,6 +2454,8 @@ watch([recipe, hslHue, hslSat, hslLum, grading, masks, relight, () => [...bypass
 // compares them per frame) and the output geometry.
 watch(() => bypass.has("curve"), () => { if (webglRenderer && !isRestoring) bakeCurveLUT(); });
 watch(() => bypass.has("transform"), () => { if (!isRestoring) scheduleCropRender(); });
+// The stroke under the pointer is drawn, not yet an edit.
+watch(liquifyLive, () => scheduleWebGLDraw());
 // The overlay is a draw parameter, not an edit: redraw, no history.
 watch([maskPreview, selectedMask], () => scheduleWebGLDraw());
 watch(viewSettings, () => { scheduleWebGLDraw(); schedulePersist(); }, { deep: true });
@@ -2732,6 +2813,7 @@ function resetRecipe(): void {
   resetCurve();
   masks.splice(0);
   erase.splice(0);
+  resetLiquify();
   resetRelight();
 }
 
@@ -4015,6 +4097,19 @@ const vWheelAdjust = {
           <path v-if="eraseLivePath" class="erase-stroke is-live" :d="eraseLivePath" :stroke-width="2 * eraseCursorR" />
           <circle v-if="eraseCursor" class="erase-cursor" :cx="eraseCursor.x" :cy="eraseCursor.y" :r="eraseCursorR" />
         </svg>
+        <!-- Liquify brush (useLiquifyEditor): same box as the crop overlay; the
+             warp itself is the feedback, so only the cursor is drawn. -->
+        <svg v-show="editTab === 'liquify' && !cropMode && webglRenderer != null" ref="liquifyOverlayRef"
+          class="crop-overlay erase-overlay liquify-overlay" :class="{ 'is-passthrough': spaceHeld }"
+          :style="{ transform: displayTransform, width: imageW + 'px', height: imageH + 'px' }"
+          :viewBox="liquifyViewBox" preserveAspectRatio="none"
+          @pointerdown="onLiquifyPointerDown" @pointermove="onLiquifyPointerMove" @pointerup="onLiquifyPointerUp"
+          @pointercancel="onLiquifyPointerUp" @pointerleave="onLiquifyPointerLeave">
+          <template v-if="liquifyCursor">
+            <circle class="erase-cursor" :cx="liquifyCursor.x" :cy="liquifyCursor.y" :r="liquifyCursorR" />
+            <circle class="erase-cursor liquify-falloff" :cx="liquifyCursor.x" :cy="liquifyCursor.y" :r="liquifyInnerR" />
+          </template>
+        </svg>
         <!-- Brush mask painter: the erase brush's editor, painting into the
              active brush component (activeBrush) instead. -->
         <svg v-show="editTab === 'masks' && activeBrushComp && !cropMode && webglRenderer != null" ref="brushOverlayRef"
@@ -4692,6 +4787,26 @@ const vWheelAdjust = {
             </div>
           </li>
         </ol>
+      </section>
+
+      <section class="panel" v-if="editTab === 'liquify' && activeSource">
+        <header class="panel-head">
+          <span class="panel-title">
+            {{ t('panel.liquify') }}
+            <span v-if="liquify.length" class="panel-dot" aria-hidden="true" />
+          </span>
+          <button class="ghost ghost-icon" type="button" :disabled="!liquify.length" :title="t('common.reset')" :aria-label="t('common.reset')" @click="resetLiquify"><JIcon :icon="IconReset" /></button>
+        </header>
+        <div class="curve-tabs" :aria-label="t('liquify.mode')">
+          <button v-for="m in LIQUIFY_MODES" :key="m" type="button"
+            :class="['curve-tab', { active: liquifyMode === m }]" @click="liquifyMode = m">{{ t(`liquify.${m}`) }}</button>
+        </div>
+        <SliderRow v-model="liquifyBrush" :label="t('liquify.size')" :min="LIQUIFY_BRUSH_MIN" :max="LIQUIFY_BRUSH_MAX" :reset-value="80" />
+        <SliderRow v-model="liquifyStrength" :label="t('liquify.strength')" :min="1" :max="100" :reset-value="LIQUIFY_STRENGTH_DEFAULT[liquifyMode]" />
+        <div class="erase-draft">
+          <span class="erase-draft-count">{{ t('liquify.count', { n: liquify.length }) }}</span>
+          <button class="ghost" type="button" :disabled="!liquify.length" @click="undoLiquifyStroke">{{ t('liquify.undoStroke') }}</button>
+        </div>
       </section>
 
       <!-- Relight: global light controls, then the rig (click the image to add). -->
