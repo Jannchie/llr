@@ -72,6 +72,12 @@ export type EditRecord = {
   snapshot: unknown;
   history: unknown[];
   historyIndex: number;
+  /**
+   * The liquify strokes the snapshots share, each once; the snapshots refer to
+   * them by index (the web app's edits.ts packEdit). Absent in records that
+   * hold their strokes inline, as every record before schema 4 does.
+   */
+  liquify?: unknown[];
   updatedAt: number;
 };
 
@@ -81,7 +87,7 @@ export class CatalogError extends Error {
   }
 }
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 const SCHEMA = `
 CREATE TABLE folders (
@@ -118,7 +124,8 @@ CREATE TABLE edits (
   snapshot TEXT NOT NULL,
   history TEXT NOT NULL,
   history_index INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  liquify TEXT
 );
 CREATE TABLE meta (
   key TEXT PRIMARY KEY,
@@ -237,6 +244,13 @@ export class Catalog {
       // a photo has no rendering of its edit until the client next shows it.
       if (version >= 1 && version < 3) {
         this.db.exec("ALTER TABLE photos ADD COLUMN preview_at INTEGER");
+      }
+      // v4: the edit's liquify stroke table (see EditRecord). Existing records
+      // keep their strokes inline and read exactly as before. The bump is what
+      // keeps an older build, which would take the stroke indices for strokes,
+      // off a library that has some.
+      if (version >= 1 && version < 4) {
+        this.db.exec("ALTER TABLE edits ADD COLUMN liquify TEXT");
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec("COMMIT");
@@ -456,13 +470,15 @@ export class Catalog {
   // ── Edits ──
 
   getEdit(photoId: string): EditRecord | null {
-    const row = this.db.prepare("SELECT snapshot, history, history_index, updated_at FROM edits WHERE photo_id = ?").get(photoId) as Row | undefined;
+    const row = this.db.prepare("SELECT snapshot, history, history_index, liquify, updated_at FROM edits WHERE photo_id = ?").get(photoId) as Row | undefined;
     if (!row) return null;
     try {
+      const liquify = str(row.liquify);
       return {
         snapshot: JSON.parse(str(row.snapshot) ?? "null"),
         history: JSON.parse(str(row.history) ?? "[]") as unknown[],
         historyIndex: num(row.history_index) ?? 0,
+        ...(liquify == null ? {} : { liquify: JSON.parse(liquify) as unknown[] }),
         updatedAt: num(row.updated_at) ?? 0,
       };
     } catch {
@@ -473,10 +489,11 @@ export class Catalog {
   putEdit(photoId: string, edit: Omit<EditRecord, "updatedAt">, updatedAt = Date.now()): void {
     if (!this.getPhoto(photoId)) throw new CatalogError(404, "Unknown photo");
     this.db.prepare(`
-      INSERT INTO edits (photo_id, snapshot, history, history_index, updated_at) VALUES (?, ?, ?, ?, ?)
+      INSERT INTO edits (photo_id, snapshot, history, history_index, liquify, updated_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(photo_id) DO UPDATE SET snapshot = excluded.snapshot, history = excluded.history,
-        history_index = excluded.history_index, updated_at = excluded.updated_at
-    `).run(photoId, JSON.stringify(edit.snapshot), JSON.stringify(edit.history), edit.historyIndex, updatedAt);
+        history_index = excluded.history_index, liquify = excluded.liquify, updated_at = excluded.updated_at
+    `).run(photoId, JSON.stringify(edit.snapshot), JSON.stringify(edit.history), edit.historyIndex,
+      edit.liquify ? JSON.stringify(edit.liquify) : null, updatedAt);
   }
 
   // ── Meta ──

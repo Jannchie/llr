@@ -80,6 +80,7 @@ describe("Catalog schema guards", () => {
     // Rewind to the schema before preview_at, as an older build left it.
     const raw = new DatabaseSync(path);
     raw.exec("ALTER TABLE photos DROP COLUMN preview_at");
+    raw.exec("ALTER TABLE edits DROP COLUMN liquify");
     raw.exec("PRAGMA user_version = 2");
     raw.close();
 
