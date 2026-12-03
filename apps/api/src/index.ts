@@ -1132,10 +1132,12 @@ function setCors(request: IncomingMessage, response: ServerResponse): void {
   response.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
 }
 
-// The destination end of a pipeline() failing once the client is gone.
+// The destination end of a pipeline() failing once the client is gone, either
+// mid-stream or before it began (ERR_STREAM_UNABLE_TO_PIPE: the tab let go of
+// a render-linear while the worker was still decoding it).
 function isClientAbort(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ERR_STREAM_PREMATURE_CLOSE" || code === "ECONNRESET" || code === "EPIPE";
+  return code === "ERR_STREAM_PREMATURE_CLOSE" || code === "ERR_STREAM_UNABLE_TO_PIPE" || code === "ECONNRESET" || code === "EPIPE";
 }
 
 function errorMessage(error: unknown): string {
