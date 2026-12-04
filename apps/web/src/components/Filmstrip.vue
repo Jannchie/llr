@@ -5,7 +5,7 @@ import { t } from "../i18n";
 import { firstItemAfter, useVirtualStrip } from "../composables/useVirtualStrip";
 import { buildFilmLayout, FILM_CELL } from "../filmLayout";
 import type { Section } from "../librarySort";
-import { IconPlus, IconX } from "@jannchie/icons";
+import { IconPlus, IconSparkle, IconX } from "@jannchie/icons";
 import { JIcon } from "@jannchie/icons-vue";
 
 // The library strip along the bottom: the open folder's photos, one row,
@@ -19,6 +19,8 @@ const props = defineProps<{
   grouped: boolean;
   activeId: string | null;
   rendering: boolean;
+  /** Whether the assistant has a run going on this photo (it carries on after the photo is left). */
+  assisting: (id: string) => boolean;
   thumbSrc: (p: Photo) => string;
   isInvalid: (id: string) => boolean;
 }>();
@@ -139,6 +141,9 @@ function onDragStart(e: DragEvent, id: string): void {
                 <img :src="thumbSrc(item.photo)" :alt="item.photo.name" draggable="false" decoding="async" />
                 <span v-if="item.photo.id === activeId && rendering" class="thumb-loading" aria-hidden="true">
                   <span class="spinner" />
+                </span>
+                <span v-if="assisting(item.photo.id)" class="film-assisting" :title="t('film.assisting')">
+                  <JIcon :icon="IconSparkle" />
                 </span>
                 <span v-if="isInvalid(item.photo.id)" class="film-badge" :title="t('film.staleHint')">{{ t('film.stale') }}</span>
               </div>
