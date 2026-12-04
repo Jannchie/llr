@@ -2465,6 +2465,38 @@ input[type="range"]:focus::-moz-range-thumb {
   border-radius: var(--radius-sm);
 }
 
+/* The assistant has a run going on this photo; it carries on off-screen. */
+.film-assisting {
+  position: absolute;
+  bottom: 4px;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--on-accent);
+  background: var(--accent);
+  animation: film-assisting-pulse 1.6s ease-in-out infinite;
+}
+
+.film-assisting svg {
+  width: 12px;
+  height: 12px;
+}
+
+@keyframes film-assisting-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .film-assisting {
+    animation: none;
+  }
+}
+
 /* ---------- Invalid source state ---------- */
 
 .invalid-state {

@@ -1,4 +1,4 @@
-import { computed, reactive, ref, watch } from "vue";
+import { computed, reactive, ref, shallowReactive, watch } from "vue";
 import { API } from "../api";
 
 /**
@@ -15,8 +15,9 @@ export type AssistantTool = {
   // Whether the tool changes the photo or looks at it — the API's nudge
   // ("you edited but never looked") needs only this, not the tool names.
   role?: "mutate" | "inspect";
+  // `scope`: the photo the run is about, which need not be the open one.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  run: (args: any) => Promise<ToolContent[]> | ToolContent[];
+  run: (args: any, scope: string | null) => Promise<ToolContent[]> | ToolContent[];
 };
 
 // How long the model may think before each step. Part of the model entry, so
@@ -113,13 +114,16 @@ export type ChatEntry =
   // is on; `thinkingMs` lands once it stops and marks the block as settled.
   | { kind: "assistant"; text: string; streaming: boolean; error?: string; usage?: TurnUsage; thinking: string; thinkingMs?: number }
   // `result` is what went back to the model, kept so the log can show it.
-  | { kind: "tool"; name: string; args: unknown; done: boolean; error?: string; result?: ToolContent[] }
+  // `waiting`: called before its photo could be worked on (still loading).
+  | { kind: "tool"; name: string; args: unknown; done: boolean; waiting?: boolean; error?: string; result?: ToolContent[] }
   // A line about the run itself, not something anyone said.
   | { kind: "status"; status: "stopped" | "nudge" | "limit" };
 
 // `cost`: what the conversation has spent so far, in dollars. `queued`: a
 // message that arrived as the turn was ending and goes out as the next one.
-type Chat = { session: string; entries: ChatEntry[]; busy: boolean; cost: number; queued: string | null };
+// `stopping`: an abort is on its way, so tool calls still waiting for their
+// photo fail instead of running.
+type Chat = { scope: string | null; session: string; entries: ChatEntry[]; busy: boolean; cost: number; queued: string | null; stopping: boolean };
 
 function pushEntry<E extends ChatEntry>(chat: Chat, entry: E): E {
   chat.entries.push(entry);
@@ -131,27 +135,40 @@ export function useAssistant(opts: {
   systemPrompt: () => string;
   /** Which photo the chat is about; each gets its own transcript and server session. */
   scope: () => string | null;
-  /** Called as a prompt goes out, before the model's first tool call. */
-  onTurnStart?: () => void;
+  /** Whether the tools can act on this photo now; a call waits until they can. */
+  ready?: (scope: string | null) => boolean;
+  /** Called as a prompt goes out, before the model's first tool call, with the photo it is about. */
+  onTurnStart?: (scope: string | null) => void;
 }) {
   // One conversation per photo, so advice about one shot never bleeds into the
   // next. The page prefix keeps a reload from resuming a server session whose
   // transcript this browser no longer has.
   const page = crypto.randomUUID().slice(0, 8);
-  const chats = new Map<string, Chat>();
+  const chats = shallowReactive(new Map<string, Chat>());
   function chatFor(scope: string | null): Chat {
     const key = scope ?? "none";
     let chat = chats.get(key);
-    if (!chat) { chat = reactive({ session: `${page}-${key}`, entries: [], busy: false, cost: 0, queued: null }); chats.set(key, chat); }
+    if (!chat) { chat = reactive({ scope, session: `${page}-${key}`, entries: [], busy: false, cost: 0, queued: null, stopping: false }); chats.set(key, chat); }
     return chat;
   }
+  // Leaving a photo mid-run does not stop the run: it carries on in that
+  // photo's transcript, and the tools act on the photo the run is about
+  // (`scope`), open or not. A call the photo is not ready for waits.
   const current = ref<Chat>(chatFor(opts.scope()));
-  watch(opts.scope, scope => {
-    // A run still going belongs to the photo we are leaving; its tools would
-    // otherwise land on the one we are switching to.
-    if (current.value.busy) abort();
-    current.value = chatFor(scope);
-  });
+  watch(opts.scope, scope => { current.value = chatFor(scope); });
+  function whenReady(chat: Chat): Promise<void> {
+    const open = () => chat.stopping || (opts.ready?.(chat.scope) ?? true);
+    if (open()) return chat.stopping ? Promise.reject(new Error("aborted")) : Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const stop = watch(open, v => {
+        if (!v) return;
+        stop();
+        if (chat.stopping) reject(new Error("aborted")); else resolve();
+      });
+    });
+  }
+  /** Photos with a run going, open or not (by scope). */
+  const running = computed(() => new Set([...chats.values()].filter(c => c.busy).map(c => c.scope)));
   const entries = computed(() => current.value.entries);
   const busy = computed(() => current.value.busy);
 
@@ -198,7 +215,9 @@ export function useAssistant(opts: {
     let body: Record<string, unknown>;
     try {
       if (!tool) throw new Error(`Unknown tool ${name}`);
-      entry.result = await tool.run(args);
+      entry.waiting = !(opts.ready?.(chat.scope) ?? true);
+      await whenReady(chat).finally(() => { entry.waiting = false; });
+      entry.result = await tool.run(args, chat.scope);
       body = { toolCallId, content: entry.result };
     } catch (err) {
       entry.error = err instanceof Error ? err.message : String(err);
@@ -208,9 +227,10 @@ export function useAssistant(opts: {
     await post(chat.session, "tool-result", body);
   }
 
-  async function send(text: string): Promise<void> {
+  // `chat`: a message queued behind a run goes out in that run's chat, which
+  // need not be the open one by then.
+  async function send(text: string, chat: Chat = current.value): Promise<void> {
     text = text.trim();
-    const chat = current.value;
     if (!text) return;
     // Mid-run, the message is steered into the model's next LLM call rather
     // than queued behind it; the bubble goes up now, marked as such.
@@ -222,11 +242,12 @@ export function useAssistant(opts: {
       const res = await post(chat.session, "steer", { text }).catch(() => null);
       if (res?.ok) return;
       chat.entries.splice(chat.entries.indexOf(bubble), 1);
-      if (chat.busy) chat.queued = text; else void send(text);
+      if (chat.busy) chat.queued = text; else void send(text, chat);
       return;
     }
     chat.busy = true;
-    opts.onTurnStart?.();
+    chat.stopping = false;
+    opts.onTurnStart?.(chat.scope);
     chat.entries.push({ kind: "user", text });
     const tools = Object.entries(opts.tools()).map(([name, t]) => ({ name, description: t.description, parameters: t.parameters, role: t.role }));
     let reply: (ChatEntry & { kind: "assistant" }) | null = null;
@@ -298,16 +319,21 @@ export function useAssistant(opts: {
       chat.busy = false;
       const queued = chat.queued;
       chat.queued = null;
-      if (queued) void send(queued);
+      if (queued) void send(queued, chat);
     }
   }
 
-  function abort(): void { current.value.queued = null; void post(current.value.session, "abort", {}); }
+  function abort(): void {
+    const chat = current.value;
+    chat.queued = null;
+    if (chat.busy) chat.stopping = true;
+    void post(chat.session, "abort", {});
+  }
   function reset(): void { current.value.entries = []; current.value.cost = 0; void post(current.value.session, "reset", {}); }
   /** What this conversation has cost so far, in dollars (the providers' own figures). */
   const spent = computed(() => current.value.cost);
 
-  return { entries, busy, models, selected, catalog, providers, spent, setKey, refreshCatalog, send, abort, reset };
+  return { entries, busy, running, models, selected, catalog, providers, spent, setKey, refreshCatalog, send, abort, reset };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -12,7 +12,7 @@ import {
 import {
   defaultCrop, cloneCrop, isDefaultCrop, imageDims, buildCropTransform,
   cropOutputRect, cropOutputSize, straightenedBBox, cssRecomposeMatrix, recomposeMatrix,
-  applyAspectRatio, resolveAspectFraction, cropOutputSizeForAspect, CROP_GUIDES, constrainCrop,
+  applyAspectRatio, resolveAspectRatio, resolveAspectFraction, cropOutputSizeForAspect, CROP_GUIDES, constrainCrop,
   ASPECT_PRESETS, defaultTransform,
   type AspectPreset, type CropState,
 } from "./rendering/crop";
@@ -59,7 +59,7 @@ import { ROOT_FOLDER_ID, useCatalog } from "./composables/useCatalog";
 import { useHistogram } from "./composables/useHistogram";
 import { renderPlan, useExport, type ExportFile, type ExportPlan } from "./composables/useExport";
 import { useAssistant, modelKey, THINKING_LEVELS, type AssistantTool, type ToolContent, type TurnUsage } from "./composables/useAssistant";
-import { binImageThrough, measureHint, measureHistogram, measurePixels } from "./rendering/histogram";
+import { binImageThrough, binRgba, measureHint, measureHistogram, measurePixels } from "./rendering/histogram";
 import ModelSettings from "./components/ModelSettings.vue";
 import AssistantMessage from "./components/AssistantMessage.vue";
 import ChatIcon, { type ChatIconName } from "./components/ChatIcon.vue";
@@ -2841,25 +2841,69 @@ function requireImage(): void {
   if (!activeSource.value || !hasLinearData) throw new Error("No image is loaded");
 }
 
-function describeEdit(): unknown {
-  const [iw, ih] = currentImageDims();
+// What the assistant's tools need to know about a photo beyond its edit: the
+// frame its decode has and what its engine offers. Read off the live state
+// while the photo is open and kept per photo (assistantFrames), so a run can
+// go on reading and editing a photo after it has been left.
+type AssistantFrame = {
+  name: string | undefined;
+  srcW: number; srcH: number; fullW: number; fullH: number;
+  lensCorr: LensCorr | null;
+  isRaw: boolean;
+  sliders: typeof SLIDER_SPECS;
+  // Sony renders only.
+  look: {
+    asShot: LookTweaks; asShotStyle: string; styles: string[];
+    sliders: { key: LookTweakKey; min: number; max: number }[];
+    cameraMatch: boolean;
+  } | null;
+  dro: { asShot: number; levels: number[] } | null;
+};
+
+function liveFrame(): AssistantFrame {
   return {
-    image: { width: srcFullW.value, height: srcFullH.value, orientedWidth: iw, orientedHeight: ih, name: activeSource.value?.name },
-    sliders: Object.fromEntries(visibleGroups.value.flatMap(g => g.items).map(sp =>
-      [sp.key, { value: recipe[sp.key], min: sp.min, max: sp.max, default: SLIDER_DEFAULTS[sp.key] }])),
-    lensBlurFocus: recipe.blurFocusX >= 0 ? (() => {
-      const [x, y] = strokeToView(recipe.blurFocusX, recipe.blurFocusY, crop, viewLens());
+    name: activeSource.value?.name,
+    srcW: srcW.value, srcH: srcH.value, fullW: srcFullW.value, fullH: srcFullH.value,
+    lensCorr, isRaw: isRawSource.value,
+    sliders: visibleGroups.value.flatMap(g => g.items),
+    look: lookAsShot.value ? {
+      asShot: { ...lookAsShot.value }, asShotStyle: lookAsShotStyle.value, styles: [...availableLooks.value],
+      sliders: lookSliders.value.map(sp => ({ ...sp })), cameraMatch: hasSonyCameraMatch.value,
+    } : null,
+    dro: droAvailable.value ? { asShot: droAsShot.value, levels: [...droLevels.value] } : null,
+  };
+}
+
+// viewLens() for a snapshot of a photo that need not be open.
+function frameLens(s: NormalizedSnapshot, f: AssistantFrame) {
+  const r = effectiveRecipe(s.recipe, new Set(s.bypass));
+  return lensWarp(f.lensCorr ? mixLensTable(f.lensCorr.distortion, (r.lensDistortion ?? 100) / 100) : undefined,
+    f.lensCorr?.caR, f.lensCorr?.caB, f.srcW, f.srcH);
+}
+
+const effectiveLookOf = (s: NormalizedSnapshot, f: AssistantFrame): LookTweaks =>
+  (s.bypass.includes("look") ? null : s.look) ?? f.look?.asShot ?? ZERO_LOOK;
+
+function describeSnapshot(s: NormalizedSnapshot, f: AssistantFrame): unknown {
+  const [iw, ih] = imageDims(f.srcW, f.srcH, s.crop.orientation);
+  const dro = s.dro ?? f.dro?.asShot ?? 0;
+  return {
+    image: { width: f.fullW, height: f.fullH, orientedWidth: iw, orientedHeight: ih, name: f.name },
+    sliders: Object.fromEntries(f.sliders.map(sp =>
+      [sp.key, { value: s.recipe[sp.key], min: sp.min, max: sp.max, default: SLIDER_DEFAULTS[sp.key] }])),
+    lensBlurFocus: s.recipe.blurFocusX >= 0 ? (() => {
+      const [x, y] = strokeToView(s.recipe.blurFocusX, s.recipe.blurFocusY, s.crop, frameLens(s, f));
       return { x: +x.toFixed(3), y: +y.toFixed(3) };
     })() : "centre",
-    hsl: Object.fromEntries(HSL_RANGES.map((r, i) => [r.key, { hue: hslHue[i], sat: hslSat[i], lum: hslLum[i] }])),
+    hsl: Object.fromEntries(HSL_RANGES.map((r, i) => [r.key, { hue: s.hslHue[i], sat: s.hslSat[i], lum: s.hslLum[i] }])),
     grading: {
-      ...Object.fromEntries(Object.entries(GRADING_NAMES).map(([name, p]) => [name, { hue: grading[`${p}H`], sat: grading[`${p}S`] }])),
-      blend: grading.blend, balance: grading.balance,
+      ...Object.fromEntries(Object.entries(GRADING_NAMES).map(([name, p]) => [name, { hue: s.grading[`${p}H`], sat: s.grading[`${p}S`] }])),
+      blend: s.grading.blend, balance: s.grading.balance,
     },
-    curve: toneCurve.value,
-    crop: { cx: crop.cx, cy: crop.cy, w: crop.w, h: crop.h, angle: crop.angle, orientation: crop.orientation, flipH: crop.flipH, flipV: crop.flipV, aspect: cropAspect.value },
+    curve: s.curve,
+    crop: { cx: s.crop.cx, cy: s.crop.cy, w: s.crop.w, h: s.crop.h, angle: s.crop.angle, orientation: s.crop.orientation, flipH: s.crop.flipH, flipV: s.crop.flipV, aspect: s.aspect },
     // In the schema's units: hues in degrees, radial feather 0..100.
-    masks: masks.map(g => ({
+    masks: s.masks.map(g => ({
       ...g,
       components: g.components.map(c =>
         c.type === "color" ? { ...c, hue: deg(c.hue), hueWidth: deg(c.hueWidth) }
@@ -2868,20 +2912,20 @@ function describeEdit(): unknown {
     })),
     // Sony renders only: the look, its tweaks on the panel scale, and DRO.
     // Null says the engine has no such stage rather than that it is off.
-    look: lookAsShot.value ? {
-      style: effectiveLookStyle.value, asShotStyle: lookAsShotStyle.value, available: availableLooks.value,
-      tweaks: Object.fromEntries(lookSliders.value.map(sp =>
-        [sp.key, { value: effectiveLook.value[sp.key], min: sp.min, max: sp.max, asShot: lookAsShot.value![sp.key] }])),
-      advancedColour: sonyAdvancedColour.value,
+    look: f.look ? {
+      style: (s.bypass.includes("look") ? null : s.lookStyle) ?? f.look.asShotStyle, asShotStyle: f.look.asShotStyle, available: f.look.styles,
+      tweaks: Object.fromEntries(f.look.sliders.map(sp =>
+        [sp.key, { value: effectiveLookOf(s, f)[sp.key], min: sp.min, max: sp.max, asShot: f.look!.asShot[sp.key] }])),
+      advancedColour: s.sonyAdvancedColour,
       // Null when the worker has no fitted table for this body: the switch
       // is not offered, so there is nothing to report or to set.
-      cameraMatch: hasSonyCameraMatch.value ? sonyCameraMatch.value : null,
-      dro: droAvailable.value ? {
-        mode: droMode.value, level: droLevel.value < 0 ? null : droLevels.value.indexOf(droLevel.value) + 1,
-        levels: droLevels.value.length, strength: effectiveDro.value, asShotStrength: droAsShot.value, maxStrength: DRO_MAX,
+      cameraMatch: f.look.cameraMatch ? s.sonyCameraMatch : null,
+      dro: f.dro ? {
+        mode: dro <= 0 ? "off" : s.droLevel < 0 ? "auto" : "level", level: s.droLevel < 0 ? null : f.dro.levels.indexOf(s.droLevel) + 1,
+        levels: f.dro.levels.length, strength: dro, asShotStrength: f.dro.asShot, maxStrength: DRO_MAX,
       } : null,
     } : null,
-    denoise: isRawSource.value ? { ...denoise } : null,
+    denoise: f.isRaw ? { ...s.denoise } : null,
   };
 }
 
@@ -3025,8 +3069,59 @@ function diffEdit(before: Snapshot, after: Snapshot): Record<string, { from: unk
 // What the photo looked like when the current turn started, and just before
 // the last set_edit: the two "before"s compare can be asked for. Neither is
 // reactive state or history — they are the model's memory, not the user's.
-let turnBaseline: NormalizedSnapshot | null = null;
-let editBaseline: NormalizedSnapshot | null = null;
+// Per photo: a run keeps going after its photo is left, and another photo's
+// run may start meanwhile. A turn that started while its photo was not open
+// (a queued message) takes its baseline at its first tool call instead.
+const baselines = new Map<string, { turn: NormalizedSnapshot; edit: NormalizedSnapshot }>();
+function baselineOf(id: string, now: NormalizedSnapshot): { turn: NormalizedSnapshot; edit: NormalizedSnapshot } {
+  let b = baselines.get(id);
+  if (!b) { b = { turn: now, edit: now }; baselines.set(id, b); }
+  return b;
+}
+
+// The photo a tool call acts on. The open one goes through the live state and
+// the preview renderer; one the user has left is read from its stored edit,
+// written back through the catalog and rendered off-screen, the way a batch
+// export renders it — so a run carries on while the user works on another.
+// A photo is edited off-screen only once its frame is known, i.e. after it
+// was open with this chat; until then its calls wait (useAssistant).
+const assistantFrames = new Map<string, AssistantFrame>();
+type AssistantTarget = { live: true; id: string } | { live: false; id: string; frame: AssistantFrame };
+// A failed decode counts as ready, so the call goes on to fail rather than wait.
+const photoReady = (id: string): boolean => id === activeId.value
+  && (decode.value.phase === "failed" || (renderedId.value === id && decode.value.phase === "ready"));
+function targetOf(scope: string | null): AssistantTarget {
+  if (!scope) throw new Error("No image is loaded");
+  if (scope === activeId.value) {
+    if (decode.value.phase === "failed") throw new Error("The photo failed to decode");
+    requireImage();
+    assistantFrames.set(scope, liveFrame());
+    return { live: true, id: scope };
+  }
+  const frame = assistantFrames.get(scope);
+  if (!frame) throw new Error("The photo is not loaded");
+  return { live: false, id: scope, frame };
+}
+async function editOf(t: AssistantTarget): Promise<NormalizedSnapshot> {
+  if (t.live) return captureSnapshot();
+  return (await snapshotFor(t.id)) ?? defaultSnapshot(t.frame.name);
+}
+
+// measure for a photo rendered off-screen: the same numbers, read off the
+// JPEG instead of the renderer's own histogram pass.
+async function measureBlob(blob: Blob): Promise<unknown> {
+  const bmp = await createImageBitmap(blob);
+  const cvs = document.createElement("canvas");
+  cvs.width = bmp.width;
+  cvs.height = bmp.height;
+  const ctx = cvs.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("2D context unavailable");
+  ctx.drawImage(bmp, 0, 0);
+  const { data } = ctx.getImageData(0, 0, bmp.width, bmp.height);
+  const m = measureHistogram(binRgba(data));
+  const hint = measureHint(m);
+  return { ...m, ...measurePixels(data, bmp.width, bmp.height), ...(hint ? { hint } : {}) };
+}
 
 async function measureFrame(): Promise<unknown> {
   const renderer = renderFrame(null, 256);
@@ -3122,35 +3217,48 @@ function aspectKeyFor(spec: string): string | null {
 
 const numOr = (v: unknown, fallback: number, min: number, max: number) => typeof v === "number" && Number.isFinite(v) ? clamp(v, min, max) : fallback;
 
+/**
+ * set_edit's arguments applied to a snapshot of photo `f`: the one place their
+ * meaning lives, for the open photo (applyAssistantEdit) and for one a run
+ * keeps editing after it was left. Returns a new snapshot.
+ */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function applyAssistantEdit(args: any): Promise<void> {
-  requireImage();
-  if (args.reset) { resetRecipe(); resetCrop(); resetLook(); }
-  for (const sp of SLIDER_SPECS) recipe[sp.key] = numOr(args.sliders?.[sp.key], recipe[sp.key], sp.min, sp.max);
+function assistantEditOf(cur: NormalizedSnapshot, args: any, f: AssistantFrame): NormalizedSnapshot {
+  const s = normalizeSnapshot(cur);
+  if (args.reset) {
+    const d = defaultSnapshot(f.name);
+    Object.assign(s, {
+      recipe: d.recipe, hslHue: d.hslHue, hslSat: d.hslSat, hslLum: d.hslLum, grading: d.grading, curve: d.curve,
+      masks: [], erase: [], liquify: [], relight: d.relight,
+      crop: d.crop, aspect: "free",
+      look: null, lookStyle: null, dro: null, droLevel: DRO_AUTO,
+    });
+  }
+  for (const sp of SLIDER_SPECS) s.recipe[sp.key] = numOr(args.sliders?.[sp.key], s.recipe[sp.key], sp.min, sp.max);
   if (typeof args.lensBlurFocus?.x === "number" && typeof args.lensBlurFocus?.y === "number") {
     // Oriented image-norm -> the source-norm point the picker would store.
-    const [u, v] = viewToStroke(clamp(args.lensBlurFocus.x, 0, 1), clamp(args.lensBlurFocus.y, 0, 1), crop, viewLens());
-    recipe.blurFocusX = clamp(u, 0, 1); recipe.blurFocusY = clamp(v, 0, 1);
+    const [u, v] = viewToStroke(clamp(args.lensBlurFocus.x, 0, 1), clamp(args.lensBlurFocus.y, 0, 1), s.crop, frameLens(s, f));
+    s.recipe.blurFocusX = clamp(u, 0, 1); s.recipe.blurFocusY = clamp(v, 0, 1);
   }
   HSL_RANGES.forEach((r, i) => {
     const band = args.hsl?.[r.key];
     if (!band) return;
-    hslHue[i] = numOr(band.hue, hslHue[i], -100, 100);
-    hslSat[i] = numOr(band.sat, hslSat[i], -100, 100);
-    hslLum[i] = numOr(band.lum, hslLum[i], -100, 100);
+    s.hslHue[i] = numOr(band.hue, s.hslHue[i], -100, 100);
+    s.hslSat[i] = numOr(band.sat, s.hslSat[i], -100, 100);
+    s.hslLum[i] = numOr(band.lum, s.hslLum[i], -100, 100);
   });
   if (args.grading) {
     for (const [name, p] of Object.entries(GRADING_NAMES)) {
-      grading[`${p}H`] = numOr(args.grading[name]?.hue, grading[`${p}H`], -180, 180);
-      grading[`${p}S`] = numOr(args.grading[name]?.sat, grading[`${p}S`], 0, 100);
+      s.grading[`${p}H`] = numOr(args.grading[name]?.hue, s.grading[`${p}H`], -180, 180);
+      s.grading[`${p}S`] = numOr(args.grading[name]?.sat, s.grading[`${p}S`], 0, 100);
     }
-    grading.blend = numOr(args.grading.blend, grading.blend, 0, 100);
-    grading.balance = numOr(args.grading.balance, grading.balance, -100, 100);
+    s.grading.blend = numOr(args.grading.blend, s.grading.blend, 0, 100);
+    s.grading.balance = numOr(args.grading.balance, s.grading.balance, -100, 100);
   }
   if (args.curve) {
-    const cur = toneCurve.value;
+    const cur = s.curve;
     const pm = args.curve.parametric ?? {};
-    toneCurve.value = normalizeToneCurve({
+    s.curve = normalizeToneCurve({
       rgb: args.curve.rgb ?? cur.rgb, red: args.curve.red ?? cur.red, green: args.curve.green ?? cur.green, blue: args.curve.blue ?? cur.blue,
       parametric: {
         ...cur.parametric,
@@ -3160,11 +3268,11 @@ async function applyAssistantEdit(args: any): Promise<void> {
         shadows: numOr(pm.shadows, cur.parametric.shadows, -100, 100),
       },
     });
-    applyCurveLUT();
   }
   if (args.crop) {
     const c = args.crop;
-    const next: CropState = {
+    const crop = s.crop;
+    s.crop = constrainCrop({
       ...crop,
       cx: numOr(c.cx, crop.cx, 0, 1), cy: numOr(c.cy, crop.cy, 0, 1),
       w: numOr(c.w, crop.w, 0.05, 1), h: numOr(c.h, crop.h, 0.05, 1),
@@ -3172,14 +3280,18 @@ async function applyAssistantEdit(args: any): Promise<void> {
       orientation: [0, 90, 180, 270].includes(c.orientation) ? c.orientation : crop.orientation,
       flipH: typeof c.flipH === "boolean" ? c.flipH : crop.flipH,
       flipV: typeof c.flipV === "boolean" ? c.flipV : crop.flipV,
-    };
-    Object.assign(crop, constrainCrop(next, srcW.value, srcH.value));
+    }, f.srcW, f.srcH);
+    // What the crop panel's aspect picker does: lock the key, fit the box to it.
     const key = typeof c.aspect === "string" ? aspectKeyFor(c.aspect) : null;
-    if (key) selectAspect(key);
+    if (key) {
+      s.aspect = key;
+      const ratio = resolveAspectRatio(key, f.srcW, f.srcH, s.crop);
+      if (ratio != null) s.crop = applyAspectRatio(s.crop, ratio, f.srcW, f.srcH);
+    }
   }
   if (Array.isArray(args.masks)) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    masks.splice(0, masks.length, ...args.masks.slice(0, MASK_GROUPS).flatMap((m: any) => {
+    s.masks = args.masks.slice(0, MASK_GROUPS).flatMap((m: any) => {
       const id = newMaskId();
       const g: MaskGroup = m?.preset in MASK_PRESETS
         ? presetGroup(m.preset as MaskPresetName, id)
@@ -3212,35 +3324,49 @@ async function applyAssistantEdit(args: any): Promise<void> {
       }
       for (const sp of MASK_ADJUST_SLIDERS) g.adjust[sp.key] = numOr(m?.adjust?.[sp.key], g.adjust[sp.key], sp.min, sp.max);
       return g.components.length ? [g] : [];
-    }));
-    selectedMask.value = masks[masks.length - 1]?.id ?? null;
+    });
   }
-  if (args.look && lookAsShot.value) {
+  if (args.look && f.look) {
     const L = args.look;
-    if (typeof L.style === "string" && availableLooks.value.includes(L.style)) setLookStyle(L.style);
+    if (typeof L.style === "string" && f.look.styles.includes(L.style)) s.lookStyle = L.style;
     if (L.tweaks) {
-      const next = { ...effectiveLook.value };
-      for (const sp of lookSliders.value) next[sp.key] = numOr(L.tweaks[sp.key], next[sp.key], sp.min, sp.max);
-      look.value = next;
+      const next = { ...effectiveLookOf(s, f) };
+      for (const sp of f.look.sliders) next[sp.key] = numOr(L.tweaks[sp.key], next[sp.key], sp.min, sp.max);
+      s.look = next;
     }
-    if (typeof L.advancedColour === "boolean") sonyAdvancedColour.value = L.advancedColour;
-    if (typeof L.cameraMatch === "boolean" && hasSonyCameraMatch.value) sonyCameraMatch.value = L.cameraMatch;
-    if (L.dro && droAvailable.value) {
-      if (["off", "auto", "level"].includes(L.dro.mode)) {
-        setDroMode(L.dro.mode, droLevels.value[Math.trunc(numOr(L.dro.level, 1, 1, droLevels.value.length)) - 1]);
+    if (typeof L.advancedColour === "boolean") s.sonyAdvancedColour = L.advancedColour;
+    if (typeof L.cameraMatch === "boolean" && f.look.cameraMatch) s.sonyCameraMatch = L.cameraMatch;
+    if (L.dro && f.dro) {
+      // setDroMode / setDro, on the snapshot.
+      if (L.dro.mode === "off") s.dro = 0;
+      else if (L.dro.mode === "auto" || L.dro.mode === "level") {
+        if ((s.dro ?? f.dro.asShot) <= 0) s.dro = 1;
+        const level = f.dro.levels[Math.trunc(numOr(L.dro.level, 1, 1, f.dro.levels.length)) - 1];
+        s.droLevel = L.dro.mode === "auto" ? DRO_AUTO : (level ?? f.dro.levels[0] ?? 0);
       }
-      if (typeof L.dro.strength === "number") setDro(L.dro.strength);
+      if (typeof L.dro.strength === "number") s.dro = clamp(L.dro.strength, 0, DRO_MAX);
     }
   }
-  if (args.denoise && isRawSource.value) {
+  if (args.denoise && f.isRaw) {
     const d = args.denoise;
-    if (typeof d.enabled === "boolean") denoise.enabled = d.enabled;
-    if (typeof d.auto === "boolean") denoise.auto = d.auto;
-    denoise.amount = numOr(d.amount, denoise.amount, 0, 100);
-    denoise.edge = numOr(d.edge, denoise.edge, 0, 100);
-    denoise.chroma = numOr(d.chroma, denoise.chroma, 0, 100);
+    if (typeof d.enabled === "boolean") s.denoise.enabled = d.enabled;
+    if (typeof d.auto === "boolean") s.denoise.auto = d.auto;
+    s.denoise.amount = numOr(d.amount, s.denoise.amount, 0, 100);
+    s.denoise.edge = numOr(d.edge, s.denoise.edge, 0, 100);
+    s.denoise.chroma = numOr(d.chroma, s.denoise.chroma, 0, 100);
   }
-  // The watchers above have now issued whatever reload the edit needs; the
+  return s;
+}
+
+// set_edit on the open photo: the new snapshot goes into the live state, and
+// the call returns once whatever re-decode it set off has landed.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function applyAssistantEdit(args: any): Promise<void> {
+  requireImage();
+  setEditState(assistantEditOf(captureSnapshot(), args, liveFrame()));
+  if (Array.isArray(args.masks)) selectedMask.value = masks[masks.length - 1]?.id ?? null;
+  applyCurveLUT();
+  // The watchers have now issued whatever reload the edit needs; the
   // model's next compare must see it landed. The denoise debounce is for a
   // dragged slider, not for one call — skip it.
   await nextTick();
@@ -3255,15 +3381,22 @@ const assistantTools: Record<string, AssistantTool> = {
     role: "inspect",
     description: "Render the photo with the current edit and return it as a JPEG (long edge ~768px). This is for the first look; prefer compare after set_edit.",
     parameters: { type: "object", properties: {} },
-    run: () => imageContent(captureFrame(null, 768)),
+    run: async (_args, scope) => {
+      const t = targetOf(scope);
+      return imageContent(t.live ? captureFrame(null, 768) : renderSnapshot(t.id, await editOf(t), 768));
+    },
   },
   compare: {
     role: "inspect",
     description: "Before/after side by side (two ~512px halves, labelled). Call it after set_edit to judge the change: too much, too little, anything clipped? `against` picks the before: the edit when this turn started (default) or the edit just before your last set_edit.",
     parameters: { type: "object", properties: { against: { type: "string", enum: ["turn_start", "previous_edit"] } } },
-    run: (args) => {
-      const before = (args?.against === "previous_edit" ? editBaseline : turnBaseline) ?? captureSnapshot();
-      return imageContent(compareFrames(before));
+    run: async (args, scope) => {
+      const t = targetOf(scope);
+      const now = await editOf(t);
+      const b = baselineOf(t.id, now);
+      const before = args?.against === "previous_edit" ? b.edit : b.turn;
+      return imageContent(t.live ? compareFrames(before)
+        : sideBySide(renderSnapshot(t.id, before, 512), renderSnapshot(t.id, now, 512), ["before", "after"]));
     },
   },
   // No role: seeing the matte is not seeing the result, so the API's
@@ -3271,39 +3404,62 @@ const assistantTools: Record<string, AssistantTool> = {
   view_mask: {
     description: "The photo next to one mask's matte (white = selected in full, black = untouched). Call it after adding or changing a mask to check the selection covers what you meant — the sky and not the white wall, the face and not the hand — before judging its adjustments with compare. `index` is the mask's position in get_edit's list (0-based; default: the last one).",
     parameters: { type: "object", properties: { index: { type: "integer", minimum: 0 } } },
-    run: (args) => {
-      requireImage();
-      if (!masks.length) throw new Error("no masks");
-      const g = masks[Math.trunc(numOr(args?.index, masks.length - 1, 0, masks.length - 1))];
-      return imageContent(matteFrames(g.id));
+    run: async (args, scope) => {
+      const t = targetOf(scope);
+      const s = await editOf(t);
+      if (!s.masks.length) throw new Error("no masks");
+      const g = s.masks[Math.trunc(numOr(args?.index, s.masks.length - 1, 0, s.masks.length - 1))];
+      return imageContent(t.live ? matteFrames(g.id)
+        : sideBySide(renderSnapshot(t.id, s, 512), renderSnapshot(t.id, s, 512, g.id), ["photo", "mask"]));
     },
   },
   measure: {
     role: "inspect",
     description: "Numbers about the current render, display-encoded 0..255: luminance percentiles and mean, clipped shadow/highlight percentages with the railed channels, mean luminance of the top/middle/bottom thirds, mean chroma, and a hint when something trips a threshold.",
     parameters: { type: "object", properties: {} },
-    run: async () => textContent(await measureFrame()),
+    run: async (_args, scope) => {
+      const t = targetOf(scope);
+      return textContent(t.live ? await measureFrame() : await measureBlob(await renderSnapshot(t.id, await editOf(t), 256)));
+    },
   },
   get_edit: {
     description: "The current edit: every slider with its range and default, HSL, colour grading, tone curve, crop, masks, the Sony Creative Look / DRO when the shot renders through the Sony engine, denoise, and the image dimensions.",
     parameters: { type: "object", properties: {} },
-    run: () => { requireImage(); return textContent(describeEdit()); },
+    run: async (_args, scope) => {
+      const t = targetOf(scope);
+      return textContent(describeSnapshot(await editOf(t), t.live ? liveFrame() : t.frame));
+    },
   },
   set_edit: {
     role: "mutate",
     description: "Apply adjustments. Every field is optional and absolute; omitted fields are left as they are. Returns only what changed, as {field: {from, to}}.",
     parameters: SET_EDIT_SCHEMA,
-    run: async (args) => {
-      requireImage();
-      // One history step per call, tagged as the assistant's: flush whatever the
-      // user was mid-way through first, then commit this edit on its own once
-      // the watchers have seen it.
-      flushPendingHistory();
-      editBaseline = captureSnapshot();
-      await applyAssistantEdit(args);
-      await nextTick();
-      flushPendingHistory(t("history.assistant"));
-      const changed = diffEdit(editBaseline, captureSnapshot());
+    run: async (args, scope) => {
+      const target = targetOf(scope);
+      let before: NormalizedSnapshot, after: NormalizedSnapshot;
+      if (target.live) {
+        // One history step per call, tagged as the assistant's: flush whatever the
+        // user was mid-way through first, then commit this edit on its own once
+        // the watchers have seen it.
+        flushPendingHistory();
+        before = captureSnapshot();
+        baselineOf(target.id, before).edit = before;
+        await applyAssistantEdit(args);
+        await nextTick();
+        flushPendingHistory(t("history.assistant"));
+        after = captureSnapshot();
+      } else {
+        // A photo the user has left: one step on its stored history, and its
+        // thumbnail re-rendered once it is written.
+        before = await editOf(target);
+        baselineOf(target.id, before).edit = before;
+        const written = await updateEdits([target.id], p => defaultSnapshot(p.name), cur => assistantEditOf(normalizeSnapshot(cur), args, target.frame));
+        // Opened while the stored edit was being read: it is live state now.
+        if (!written.length) throw new Error("The photo was opened while this edit was applied; call set_edit again");
+        queuePreviewRefresh(written);
+        after = await editOf(target);
+      }
+      const changed = diffEdit(before, after);
       return textContent(Object.keys(changed).length ? { changed } : { changed: {}, note: "nothing changed" });
     },
   },
@@ -3334,12 +3490,22 @@ function assistantSystemPrompt(): string {
 }
 
 const {
-  entries: chatEntries, busy: chatBusy, models: chatModels, selected: chatModel,
+  entries: chatEntries, busy: chatBusy, running: chatRunning, models: chatModels, selected: chatModel,
   catalog: chatCatalog, providers: chatProviders, spent: chatSpent, setKey: setChatKey, refreshCatalog: refreshChatCatalog,
   send: sendChat, abort: abortChat, reset: resetChat,
 } = useAssistant({
   tools: () => assistantTools, systemPrompt: assistantSystemPrompt, scope: () => activeId.value,
-  onTurnStart: () => { turnBaseline = editBaseline = activeSource.value && hasLinearData ? captureSnapshot() : null; },
+  // The open photo is ready once its pixels are on screen; a left one once
+  // its frame is known (targetOf).
+  ready: (scope) => !!scope && (scope === activeId.value ? photoReady(scope) : assistantFrames.has(scope)),
+  onTurnStart: (scope) => {
+    if (!scope) return;
+    if (scope === activeId.value && photoReady(scope) && decode.value.phase === "ready") {
+      assistantFrames.set(scope, liveFrame());
+      const now = captureSnapshot();
+      baselines.set(scope, { turn: now, edit: now });
+    } else baselines.delete(scope);
+  },
 });
 // The provider of the selected model, when the server has no key for it: the
 // request would come back as a provider's error, with nothing to say where a
@@ -3435,7 +3601,8 @@ const TOOL_ICONS: Record<string, ChatIconName> = { view_image: "eye", get_edit: 
 function toolIcon(e: { name: string; done: boolean; error?: string }): ChatIconName {
   return !e.done ? "loader" : e.error ? "alert" : TOOL_ICONS[e.name] ?? "tool";
 }
-const toolMeta = (e: { done: boolean; error?: string }): string => !e.done ? t("chat.tool.running") : e.error ?? "";
+const toolMeta = (e: { done: boolean; waiting?: boolean; error?: string }): string =>
+  e.waiting ? t("chat.tool.waiting") : !e.done ? t("chat.tool.running") : e.error ?? "";
 function toolSummary(entry: { name: string; args: unknown }): string {
   if (entry.name !== "set_edit" || !entry.args || typeof entry.args !== "object") return "";
   return Object.keys(entry.args as object).join(", ");
@@ -3593,8 +3760,8 @@ async function runPreviewQueue(): Promise<void> {
 }
 
 /** Render a photo's snapshot off-screen at `maxEdge` (another photo than the open one). */
-async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number): Promise<Blob> {
-  const plan = { ...await offscreenPlan(id, settings), decode: { halfSize: true, maxSize: 2048 } };
+async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number, matte?: string): Promise<Blob> {
+  const plan = { ...await offscreenPlan(id, settings, matte), decode: { halfSize: true, maxSize: 2048 } };
   return (await renderPlan(plan, { maxEdge, quality: 0.85 })).blob;
 }
 
@@ -3604,7 +3771,7 @@ async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge:
  * ones the preview would have had — and its params are built once the decode
  * says how large the frame is.
  */
-async function offscreenPlan(id: string, settings: NormalizedSnapshot): Promise<ExportPlan> {
+async function offscreenPlan(id: string, settings: NormalizedSnapshot, matte?: string): Promise<ExportPlan> {
   const off = new Set(settings.bypass);
   const body: LinearRequest = {
     sourceId: id, halfSize: true, maxSize: 2048, purpose: "export",
@@ -3620,7 +3787,7 @@ async function offscreenPlan(id: string, settings: NormalizedSnapshot): Promise<
   ]);
   return buildPlan(id, settings, {
     params: (meta) => buildPipelineParams(settings, {
-      matte: null, ctx: { lensCorr: parseLensCorr(meta.colorProfile?.lensCorr), srcW: meta.width, srcH: meta.height },
+      matte: matte ?? null, ctx: { lensCorr: parseLensCorr(meta.colorProfile?.lensCorr), srcW: meta.width, srcH: meta.height },
     }),
     relightGeometry: geo, ai,
   });
@@ -4996,7 +5163,7 @@ const vWheelAdjust = {
     </aside>
 
     <Filmstrip ref="filmstrip" v-if="folderPhotos.length && libraryView === 'develop'" :sections="library.sections" :grouped="library.grouped" :active-id="activeId"
-      :rendering="isDecoding" :thumb-src="thumbSrc" :is-invalid="(id) => activeSource?.id === id && !!activeSource.invalid"
+      :rendering="isDecoding" :assisting="(id) => chatRunning.has(id)" :thumb-src="thumbSrc" :is-invalid="(id) => activeSource?.id === id && !!activeSource.invalid"
       @select="selectSource" @remove="(id) => removePhotosConfirmed([id])" @import="pickFiles"
       @section="(i) => filmSection = i" />
 

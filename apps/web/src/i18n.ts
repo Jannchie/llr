@@ -225,6 +225,7 @@ const en = {
   "chat.tool.view_mask": "Checking a mask",
   "chat.tool.measure": "Measuring the render",
   "chat.tool.running": "running…",
+  "chat.tool.waiting": "waits for the photo to load",
   "chat.status.stopped": "Stopped",
   "chat.status.nudge": "Asked the assistant to check its result",
   "chat.status.limit": "This request reached its limit on calls or cost — send “continue” to carry on",
@@ -512,6 +513,7 @@ const en = {
   // Filmstrip
   "film.import": "Import",
   "film.stale": "Stale",
+  "film.assisting": "The assistant is working on this photo",
   "film.staleHint": "Source file no longer available — re-import it",
   "film.remove": "Remove from library (the original file on disk is untouched)",
   "aria.removeFromLibrary": "Remove from library",
@@ -804,6 +806,7 @@ const zh: Record<MessageKey, string> = {
   "chat.tool.view_mask": "检查蒙版选区",
   "chat.tool.measure": "测量画面",
   "chat.tool.running": "运行中…",
+  "chat.tool.waiting": "等待照片加载",
   "chat.status.stopped": "已停止",
   "chat.status.nudge": "已要求助手检查结果",
   "chat.status.limit": "这次请求达到了调用次数或花费上限——发送“继续”可接着做",
@@ -1066,6 +1069,7 @@ const zh: Record<MessageKey, string> = {
 
   "film.import": "导入",
   "film.stale": "已失效",
+  "film.assisting": "AI 正在修这张照片",
   "film.staleHint": "源文件已不可用——请重新导入",
   "film.remove": "从图库移除（磁盘上的原文件不受影响）",
   "aria.removeFromLibrary": "从图库移除",
