@@ -19,7 +19,7 @@ fused single-pass shader over the worker's scene-linear data.
 ## Commands
 
 ```bash
-pnpm --filter @llr/web dev     # vite (proxies /api to :8790)
+pnpm --filter @llr/web dev     # vite (proxies /api to :41190)
 pnpm --filter @llr/web test    # vitest
 pnpm --filter @llr/web check   # vue-tsc
 ```

@@ -69,7 +69,7 @@ and lens a frame came from, and without it there is no Sony rendering to show.
 
 ```bash
 pnpm install
-pnpm dev        # api on :8790, web on the port Vite prints
+pnpm dev        # api on :41190, web on the port Vite prints
 ```
 
 Both listen on this machine only. `pnpm dev:lan` serves the web app to the

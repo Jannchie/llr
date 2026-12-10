@@ -51,6 +51,6 @@ once a day and before a schema migration (`src/catalog-backup.ts`).
 ## Commands
 
 ```bash
-pnpm --filter @llr/api dev    # tsx src/index.ts on :8790
+pnpm --filter @llr/api dev    # tsx src/index.ts on :41190
 pnpm --filter @llr/api test   # vitest (protocol module)
 ```
