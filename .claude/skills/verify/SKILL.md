@@ -8,7 +8,7 @@ description: Build, launch, and drive the LLR web app to verify changes end-to-e
 ## Launch
 
 ```bash
-pnpm dev   # starts @llr/api (port 8790) + @llr/web (vite, port 5173 or next free — read the log!)
+pnpm dev   # starts @llr/api (port 41190) + @llr/web (vite, port 5173 or next free — read the log!)
 ```
 
 - The API spawns the Python worker daemon itself (`uv run --project apps/worker llr-worker daemon`); no separate worker start needed.
@@ -48,7 +48,7 @@ pnpm dev   # starts @llr/api (port 8790) + @llr/web (vite, port 5173 or next fre
 ## Gotchas
 
 - Stopping `pnpm dev` can leave the API (`tsx src/index.ts`) and worker daemon alive,
-  holding port 8790 → next start dies with EADDRINUSE. `pkill -f "tsx src/index.ts";
+  holding port 41190 → next start dies with EADDRINUSE. `pkill -f "tsx src/index.ts";
   pkill -f "llr-worker daemon"` before relaunching.
 - Run `pnpm dev` from the repo root — the shell cwd persists between Bash calls, and
   from `apps/web` it silently starts only Vite (API missing → decode hangs on proxy

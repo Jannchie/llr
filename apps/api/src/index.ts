@@ -48,7 +48,7 @@ import {
   type RenderLinearBody,
 } from "./protocol.js";
 
-const port = Number(process.env.PORT ?? 8790);
+const port = Number(process.env.PORT ?? 41190);
 const host = process.env.HOST ?? "127.0.0.1";
 // `pnpm dev:lan`: the web app is being served to other machines on the
 // network, so pages opened by a private-network IP are trusted like localhost

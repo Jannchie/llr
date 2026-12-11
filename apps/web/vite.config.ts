@@ -3,7 +3,7 @@ import { defineConfig } from "vite";
 
 // Overridable so a second dev instance (another PORT for the api, --port for
 // vite) can run beside one that is already up.
-const apiTarget = process.env.LLR_API_URL ?? "http://localhost:8790";
+const apiTarget = process.env.LLR_API_URL ?? "http://localhost:41190";
 
 export default defineConfig(({ command }) => ({
   plugins: [vue()],
@@ -18,7 +18,7 @@ export default defineConfig(({ command }) => ({
     // The host is the script's: `dev` binds this machine only, `dev:lan`
     // 0.0.0.0 (and starts the API in its LAN mode, which is what lets a page
     // opened by a network IP through the origin gate).
-    port: 5180,
+    port: 41180,
     proxy: {
       "/api": {
         target: apiTarget,

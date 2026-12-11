@@ -250,16 +250,16 @@ describe("buildLinearFrameHeader", () => {
 describe("isLocalOrigin", () => {
   it("allows localhost and 127.0.0.1 on any port", () => {
     expect(isLocalOrigin("http://localhost:5173")).toBe(true);
-    expect(isLocalOrigin("http://127.0.0.1:8790")).toBe(true);
+    expect(isLocalOrigin("http://127.0.0.1:41190")).toBe(true);
     expect(isLocalOrigin("http://[::1]:5173")).toBe(true);
   });
 
   it("allows private-network IP literals in LAN mode only (dev:lan, opened by LAN IP)", () => {
     for (const origin of [
-      "http://172.19.63.184:5180", // WSL seen from the Windows browser
-      "http://192.168.1.10:5180",
-      "http://10.255.255.254:5180",
-      "http://100.100.7.7:5180", // Tailscale
+      "http://172.19.63.184:41180", // WSL seen from the Windows browser
+      "http://192.168.1.10:41180",
+      "http://10.255.255.254:41180",
+      "http://100.100.7.7:41180", // Tailscale
     ]) {
       expect(isLocalOrigin(origin, true), origin).toBe(true);
       // By default a router's admin page or a captive portal is not this machine.
@@ -272,9 +272,9 @@ describe("isLocalOrigin", () => {
       "http://example.com",
       "http://localhost.evil.com",
       "http://10.evil.com", // DNS name, not an IP literal
-      "http://8.8.8.8:5180",
-      "http://172.32.0.1:5180", // one past RFC1918's 172.16/12
-      "http://100.128.0.1:5180", // one past CGNAT's 100.64/10
+      "http://8.8.8.8:41180",
+      "http://172.32.0.1:41180", // one past RFC1918's 172.16/12
+      "http://100.128.0.1:41180", // one past CGNAT's 100.64/10
       "not a url",
       "",
     ]) {
@@ -286,9 +286,9 @@ describe("isLocalOrigin", () => {
 
 describe("isLocalOrigin", () => {
   it("keeps the cross-origin dev setup working", () => {
-    // The web dev server is on 5180 and the API on 8790, so normal development
+    // The web dev server is on 41180 and the API on 41190, so normal development
     // is cross-origin and must not be gated out.
-    expect(isLocalOrigin("http://localhost:5180")).toBe(true);
+    expect(isLocalOrigin("http://localhost:41180")).toBe(true);
   });
 
   it("rejects the origins a hostile page would send", () => {
@@ -299,19 +299,19 @@ describe("isLocalOrigin", () => {
 
 describe("isAllowedHost", () => {
   it("accepts local hosts and the configured bind host", () => {
-    expect(isAllowedHost("127.0.0.1:8790", "127.0.0.1")).toBe(true);
-    expect(isAllowedHost("localhost:8790", "127.0.0.1")).toBe(true);
-    expect(isAllowedHost("dev.box:8790", "dev.box")).toBe(true);
+    expect(isAllowedHost("127.0.0.1:41190", "127.0.0.1")).toBe(true);
+    expect(isAllowedHost("localhost:41190", "127.0.0.1")).toBe(true);
+    expect(isAllowedHost("dev.box:41190", "dev.box")).toBe(true);
     expect(isAllowedHost(undefined, "127.0.0.1")).toBe(true); // HTTP/1.0 clients
   });
 
   it("takes a private-network Host in LAN mode only", () => {
-    expect(isAllowedHost("192.168.1.10:8790", "127.0.0.1", true)).toBe(true);
-    expect(isAllowedHost("192.168.1.10:8790", "127.0.0.1")).toBe(false);
+    expect(isAllowedHost("192.168.1.10:41190", "127.0.0.1", true)).toBe(true);
+    expect(isAllowedHost("192.168.1.10:41190", "127.0.0.1")).toBe(false);
   });
 
   it("rejects a rebound hostname pointed at the bind address", () => {
-    expect(isAllowedHost("evil.example:8790", "127.0.0.1")).toBe(false);
+    expect(isAllowedHost("evil.example:41190", "127.0.0.1")).toBe(false);
     expect(isAllowedHost("localhost.evil.example", "127.0.0.1")).toBe(false);
     expect(isAllowedHost("", "127.0.0.1")).toBe(false);
   });
