@@ -405,8 +405,11 @@ uniform sampler2D u_sepia_lut;
 // the curve the camera wrote into this shot's RAW. It runs before everything
 // else here because that is where the engine runs it — right after demosaic,
 // ahead of the colour matrix. Applying it after the matrix instead is the same
-// arithmetic: a scalar gain commutes with a linear transform, which is what
-// lets the strength move without re-decoding (worker sony/dro.py).
+// arithmetic for the matrix's 3x3 (a scalar gain commutes with a linear
+// transform), which is what lets the strength move without re-decoding (worker
+// sony/dro.py). The matrix's quadratic lift and SSCS's highlight threshold do
+// not commute; both act on bright pixels, where DRO's gain is near 1 (worker
+// sony/profile.py apply_sony_profile).
 uniform int u_droActive;
 uniform sampler2D u_dro_lut;
 uniform vec2 u_droScale;        // (log ceiling, luma at normalised white)

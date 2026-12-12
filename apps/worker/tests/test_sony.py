@@ -77,6 +77,7 @@ from llr_worker.sony.linear_matrix import (
     N_KNOT,
     SegmentedMatrix,
     expand,
+    hue_index,
     matrices_from_coeff,
 )
 from llr_worker.sony.profile import (
@@ -290,7 +291,8 @@ def fake_coeff(seed: int = 0) -> np.ndarray:
 
 
 def test_every_knot_matrix_preserves_neutrals() -> None:
-    """Rows summing to 1 is what lets the matrix take camera RGB at any scale."""
+    """Rows summing to 1 is what keeps greys grey (and I - M's rows summing to 0
+    keeps the lift off them too)."""
     knots = matrices_from_coeff(fake_coeff())
     assert np.allclose(knots.sum(axis=2), 1.0, atol=1e-6)
 
@@ -332,12 +334,43 @@ def test_the_compiled_apply_is_the_numpy_form_to_the_bit() -> None:
     assert np.array_equal(matrix.apply(img.reshape(-1, 3)), ref.reshape(-1, 3))
 
 
-def test_apply_is_scale_invariant() -> None:
-    """Doubling the exposure must double the output, not shift its colour."""
+def test_the_lift_only_adds_and_fades_out_in_the_shadows() -> None:
+    """The second-order lift is kept only where positive, so no channel ever
+    comes out below the plain 3x3; and being quadratic, it vanishes relative
+    to the linear part as the frame darkens — which is why the transform is
+    no longer scale-invariant and must be fed the engine's own scale."""
     matrix = SegmentedMatrix(fake_coeff(3))
     rng = np.random.default_rng(4)
     img = rng.random((8, 8, 3), dtype=np.float32) * 0.9 + 0.05
-    assert np.allclose(matrix.apply(img * 2.0), matrix.apply(img) * 2.0, rtol=1e-5)
+    plain = np.einsum("...ij,...j->...i", matrix.table[hue_index(img)], img)
+    assert np.all(matrix.apply(img) >= plain - 1e-6)
+    s = np.float32(1 / 256)
+    assert np.allclose(matrix.apply(img * s) / s, plain, rtol=0, atol=5e-3)
+
+
+LIFT_FIXTURE = Path(__file__).parent / "fixtures" / "linear_matrix_lift.npz"
+
+
+def test_the_matrix_matches_the_engine_over_the_whole_input_space() -> None:
+    """6000 colours drawn from a 100^3 grid over 0..16383 that
+    sony_repro/tools/stage_inject.py wrote into ZcTaskSIMDLinearMatrix16's
+    input inside Edit.exe, with the engine's outputs and DSC00140's (ILCE-7CM2)
+    own knot table. A grid rather than a photograph, because photographs left
+    whole regions unverified: the second-order lift never fired on them, and
+    the hue LUT calibrated on them was up to a segment off on saturated colour.
+    Unfiltered: the residue (a few in 16383 on values near the top of the
+    range) is measured here, not excluded."""
+    z = np.load(LIFT_FIXTURE)
+    matrix = SegmentedMatrix(z["coeff"])
+    rgb = z["rgb_in"].astype(np.float32) / np.float32(8192)
+    err = np.abs(np.trunc(np.clip(matrix.apply(rgb) * 8192, 0, 16383)) - z["rgb_out"]).max(axis=1)
+    assert np.mean(err == 0) > 0.94
+    assert np.mean(err <= 4) > 0.99
+    assert err.max() <= 21
+    # Without the lift the 3x3 misses by up to ~1600.
+    plain = np.einsum("...ij,...j->...i", matrix.table[hue_index(rgb)], rgb)
+    plain = np.trunc(np.clip(plain * 8192, 0, 16383))
+    assert np.abs(plain - z["rgb_out"]).max() > 1000
 
 
 @requires_sample
@@ -2103,3 +2136,40 @@ def test_off_stays_off_when_the_file_cannot_say(tmp_path: Path) -> None:
     path = tmp_path / "not-a-raw.bin"
     path.write_bytes(b"nothing to see here")
     assert resolve_as_shot_style("Off", path) == "OFF"
+
+
+SSCS_FIXTURE = Path(__file__).parent / "fixtures" / "sscs_grid.npz"
+
+
+def test_sscs_is_the_engines_stage_bit_for_bit() -> None:
+    """4000 colours from the 100^3 grid stage_inject.py wrote into ZcTaskSSCS
+    inside Edit.exe (3000 the engine moved, 1000 it left alone), against both
+    forms: the per-pixel kernel the matrix pass inlines and the numpy oracle."""
+    from numba import njit
+
+    from llr_worker.sony import sscs
+
+    z = np.load(SSCS_FIXTURE)
+    rgb, want = z["rgb_in"].astype(np.int64), z["rgb_out"].astype(np.int64)
+    assert np.array_equal(sscs.apply_reference(rgb), want)
+
+    @njit
+    def run(a: np.ndarray) -> np.ndarray:
+        o = np.empty_like(a)
+        for i in range(a.shape[0]):
+            o[i, 0], o[i, 1], o[i, 2] = sscs.sscs_px(a[i, 0], a[i, 1], a[i, 2])
+        return o
+
+    assert np.array_equal(run(rgb), want)
+
+
+def test_the_matrix_pass_runs_sscs_ahead_of_it_when_asked() -> None:
+    """The fused kernel and the numpy form agree with SSCS on, and SSCS only
+    touches pixels it triggers on: a dim frame comes out as with it off."""
+    matrix = SegmentedMatrix(fake_coeff(6))
+    rng = np.random.default_rng(12)
+    img = (np.rint(rng.random((300, 41, 3)) * 16383) / 8192).astype(np.float32)
+    assert np.array_equal(matrix.apply(img, sscs=True), matrix.apply_reference(img, sscs=True))
+    assert not np.array_equal(matrix.apply(img, sscs=True), matrix.apply(img))
+    dim = img * np.float32(0.14)  # every channel under SSCS's 2380 of 16383
+    assert np.array_equal(matrix.apply(dim, sscs=True), matrix.apply(dim))

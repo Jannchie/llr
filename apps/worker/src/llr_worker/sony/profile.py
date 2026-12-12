@@ -913,8 +913,10 @@ def look_render_info(
         # ChromaSuppres is reproduced now (sony/chromasuppres.py), bit-exactly
         # against the engine's own tiles — it was never the identity the note
         # here used to claim, it just hides in the mid-tones as a flat 255/256.
-        # What is left of the engine is SSCS (touches no pixel on a whole
-        # frame), AreaComp (0.9999) and ITP. On shots without DRO, those come to
+        # SSCS is reproduced too (sony/sscs.py; it fires on bright, nearly
+        # neutral highlights, which the frame it was first measured on lacked).
+        # What is left of the engine is AreaComp (0.9999) and ITP. On shots
+        # without DRO, those came to
         # a chroma ratio of 0.983..1.008 and under half a degree of hue against
         # the engine's own output.
         limitations=_limitations(table is not None, borrowed,
@@ -993,6 +995,9 @@ def apply_sony_profile(
 ) -> tuple[np.ndarray, SonyRenderInfo]:
     """Camera RGB -> scene-linear ProPhoto (D50), plus the matching tone curve.
 
+    `camera_rgb` is on the engine's scale, 1.0 = 8192 (sony/itp.py): SSCS's
+    thresholds and the matrix's lift are not scale-invariant.
+
     `style` selects which of the RAW's ten calibrations to use; callers gate on
     can_render first, because the tone curve is per-channel and a wrong one
     shifts hue rather than just brightness — an Instant frame rendered through
@@ -1004,13 +1009,22 @@ def apply_sony_profile(
     apply_look_overrides.
 
     DRO does not touch these pixels either, and for a reason worth stating: it
-    is one scalar gain per pixel, and a scalar commutes with the matrix, so
-    applying it in the shader afterwards gives the same answer as applying it
+    is one scalar gain per pixel, and a scalar commutes with the matrix's 3x3,
+    so applying it in the shader afterwards gives the same answer as applying it
     here beforehand. That is what keeps the strength control off the decode path.
+    Two engine steps here do not commute with it, and are approximated: the
+    matrix's second-order lift (linear_matrix.py), which on gained pixels
+    scales with the gain squared where ours scales with the gain; and SSCS
+    (sscs.py), which triggers on an absolute threshold (every channel past
+    0.29 of white), so a mid-tone DRO lifts past it is desaturated by the
+    engine and not here. Both bite on bright pixels, where DRO's gain is
+    close to 1; how far that holds near the 0.29 threshold is not measured.
     """
     matrix = SegmentedMatrix(unpack_param_block(cal.param_block))
-    # Rec.709 -> ProPhoto and the clip ride in the matrix kernel's own pass.
-    linear_prophoto = matrix.apply(camera_rgb, post=REC709_TO_PROPHOTO_D50)
+    # SSCS (the engine's highlight desaturation, sony/sscs.py) ahead of it,
+    # Rec.709 -> ProPhoto and the clip behind it: all in the matrix kernel's
+    # one pass.
+    linear_prophoto = matrix.apply(camera_rgb, post=REC709_TO_PROPHOTO_D50, sscs=True)
     return linear_prophoto, look_render_info(cal, style, tweaks, dro=dro, dro_gain=dro_gain,
                                              dro_grid=dro_grid, sharpen=sharpen,
                                              spica=spica, chroma_suppres=chroma_suppres,
