@@ -2013,10 +2013,12 @@ export class PipelineRenderer {
       const cell = Math.abs(raw - Math.round(raw)) < 1e-3 ? Math.round(raw) : raw;
       marble = this.cachedMarbleTargets(w, h, cell);
     }
-    // The match, last. It needs a buffer of its own only when the compose
-    // would otherwise be reading `scene` while writing the match's input —
-    // Spica's intermediate is idle then and does the job (runSonyPost). Like
-    // Spica and Marble it drops out alone if that will not allocate.
+    // The match: last, or just ahead of Marble when Marble runs (runSonyPost
+    // says why). It needs a buffer of its own only when the compose would
+    // otherwise be reading `scene` while writing the match's input — with
+    // Spica, YNR or BSNR their intermediate is idle then and does the job,
+    // and with Marble `scene` is free by the time the match runs. Like Spica
+    // and Marble it drops out alone if that will not allocate.
     let match: SonyPostTargets["match"] = null;
     if (this.cameraMatchOn() && this.postProgram("cameraMatch")) {
       const detail = this.sonyClarity || this.sonySharpen || this.sonySpica;
@@ -2416,11 +2418,16 @@ export class PipelineRenderer {
       src = dst;
     }
 
-    // Where the chain lands. Without the match it is `fbo`, as it always was.
-    // With it, a buffer the chain has finished reading by then: with Marble,
-    // `scene` (its passes read `out`); with Spica, whichever of scene and mid
-    // the compose is not reading; otherwise the match's own (prepareSonyPost).
-    const last = !match ? null : t.marble ? scene : mid ? (src === scene ? mid : scene) : match.buffer!;
+    // With Marble on, the match runs *ahead* of it — compose -> match ->
+    // Marble — not last. The match moves colours toward and past the sRGB
+    // edge, and the clip there turns luma noise into chroma noise: on a deep
+    // blue at ISO 4000 (DSC00140) it put 1.5x the chroma grain back on top of
+    // what Marble had just removed. Ahead of Marble that grain is Marble's to
+    // clean, and the colours it was fitted on are unchanged — Marble moves
+    // noise, not means. Without Marble the match stays last, and the chain
+    // lands for it in a buffer the compose is not reading: with Spica, YNR or
+    // BSNR whichever of scene and mid that is, otherwise the match's own.
+    const last = match && !t.marble ? (mid ? (src === scene ? mid : scene) : match.buffer!) : null;
     const finalDst = last ? last.fbo : fbo;
     // With Marble on, the compose lands in its own buffer so there is something
     // for it to read; with it off this is the final destination and the line
@@ -2445,12 +2452,21 @@ export class PipelineRenderer {
       gl.activeTexture(gl.TEXTURE0);
     });
 
-    if (t.marble && this.sonyMarble) this.runMarble(t.marble, this.sonyMarble, finalDst, w, h);
+    if (t.marble && this.sonyMarble) {
+      // `scene` is free once the compose has read it: the match writes there.
+      let input = t.marble.out;
+      if (match) {
+        this.runCameraMatch(input.tex, scene.fbo);
+        input = scene;
+      }
+      this.runMarble(t.marble, this.sonyMarble, input.tex, fbo, w, h);
+    }
     if (last) this.runCameraMatch(last.tex, fbo);
   }
 
   /**
-   * Camera match, the chain's last stage: the finished display-encoded frame
+   * Camera match, the chain's last stage (or the one before Marble, when
+   * Marble runs — runSonyPost): the finished display-encoded frame
    * through the fitted CIELAB tables and back (passes.ts CAMERA_MATCH_SHADER,
    * reference in sony_repro/tools/camera_match_fit.py, mirror in
    * camera-match.ts). The tables are per-profile textures
@@ -2485,13 +2501,14 @@ export class PipelineRenderer {
    *
    * Only the first three run at 1/4 resolution; the compose is full-res and
    * writes straight to the destination, which is why `out` exists — it is what
-   * the sharpen/Clarity compose wrote and what these four read.
+   * the sharpen/Clarity compose wrote. `src` is what these four read: `out`,
+   * or the camera match's output when the match runs ahead of Marble.
    *
    * Checked against the reference on a crop of the engine's own tile input by
    * `scripts/marble-check.ts`.
    */
   private runMarble(
-    m: NonNullable<SonyPostTargets["marble"]>, p: MarbleUniforms,
+    m: NonNullable<SonyPostTargets["marble"]>, p: MarbleUniforms, src: WebGLTexture,
     fbo: WebGLFramebuffer | null, w: number, h: number,
   ): void {
     const gl = this.gl;
@@ -2501,7 +2518,7 @@ export class PipelineRenderer {
     const compose = this.sonyPostProgs.get("marbleCompose")!;
 
     gl.viewport(0, 0, m.w, m.h);
-    this.blitQuad(down.prog, m.out.tex, m.down.fbo, () => {
+    this.blitQuad(down.prog, src, m.down.fbo, () => {
       gl.uniform1f(down.u["u_cell"]!, m.cell);
       // As many taps as the cell spans texels: f at export, fewer on a
       // preview, where extra taps would only re-read the same texels.
@@ -2517,7 +2534,7 @@ export class PipelineRenderer {
     });
 
     gl.viewport(0, 0, w, h);
-    this.blitQuad(compose.prog, m.out.tex, fbo, () => {
+    this.blitQuad(compose.prog, src, fbo, () => {
       // blitQuad binds the first sampler on unit 0; the second needs saying.
       gl.uniform1i(compose.u["u_scene"]!, 0);
       gl.uniform1i(compose.u["u_blur"]!, 1);
