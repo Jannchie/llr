@@ -151,7 +151,7 @@ IFD0 tag 0xc634 (DNGPrivateData,内联的 uint32 = SR2Private IFD 偏移)
 | 位置 | 内容 |
 |---|---|
 | `apps/worker/.../sony/sr2.py` | 解密 + 位流解包 + `look_calibrations()` 读十份平行标定 |
-| `apps/worker/.../sony/linear_matrix.py` | 分段矩阵 + `data/hue_index_lut.npz` |
+| `apps/worker/.../sony/linear_matrix.py` | 分段矩阵(引擎的定点色相索引 + 二次抬升) |
 | `apps/worker/.../sony/tone.py` | 曲线重建(x/128, y/16)+ 机内微调叠加 |
 | `apps/worker/.../sony/profile.py` | 接入层:矩阵 → Rec709→ProPhoto(D50),曲线打包 |
 | `apps/worker/.../sony/data/tone_family.npz` | 微调用的 37 条静态算子曲线(73 KB) |

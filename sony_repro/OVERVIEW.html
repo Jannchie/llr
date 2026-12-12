@@ -2066,7 +2066,7 @@ Cb = gain[v2 &gt;= 0 ? p4 : p6] * v2</pre>
             </thead>
             <tbody>
               <tr><td class="num-col"><code>sony/sr2.py</code></td><td>SR2 解密 + 位流解包 + <code>look_calibrations()</code> 读十份平行标定</td></tr>
-              <tr><td class="num-col"><code>sony/linear_matrix.py</code></td><td>分段矩阵 + <code>data/hue_index_lut.npz</code></td></tr>
+              <tr><td class="num-col"><code>sony/linear_matrix.py</code></td><td>分段矩阵(引擎的定点色相索引 + 二次抬升)</td></tr>
               <tr><td class="num-col"><code>sony/tone.py</code></td><td>曲线重建（<code>x/128, y/16</code>）+ 机内微调叠加</td></tr>
               <tr><td class="num-col"><code>sony/chroma.py</code></td><td>RGB2YCC / YGamma / YCC2RGB 段</td></tr>
               <tr><td class="num-col"><code>sony/profile.py</code></td><td>接入层：矩阵 → Rec709→ProPhoto(D50)，曲线打包下发</td></tr>

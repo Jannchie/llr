@@ -25,11 +25,10 @@ def test_banded_copies_match_numpy() -> None:
 def test_segment_kernel_post_matrix_matches_the_separate_passes() -> None:
     rng = np.random.default_rng(1)
     frame = rng.random((64, 48, 3), dtype=np.float32) * 2 - 0.2
-    table = (np.eye(3, dtype=np.float32) + rng.normal(0, 0.2, (16, 3, 3))).astype(np.float32)
-    lut = np.linspace(0, 15, 64, dtype=np.float32)
+    table = (np.eye(3, dtype=np.float32) + rng.normal(0, 0.2, (1024, 3, 3))).astype(np.float32)
     post = np.array([[0.53, 0.33, 0.14], [0.10, 0.85, 0.05], [0.02, 0.10, 0.88]], np.float32)
-    plain = linear_matrix_numba.apply(frame, table, lut)
-    fused = linear_matrix_numba.apply(frame, table, lut, post=post)
+    plain = linear_matrix_numba.apply(frame, table)
+    fused = linear_matrix_numba.apply(frame, table, post=post)
     assert np.allclose(fused, np.clip(plain @ post.T, 0, None), rtol=1e-6, atol=1e-7)
     assert fused.min() == 0.0   # the negatives were clipped
 

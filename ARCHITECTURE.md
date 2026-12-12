@@ -50,9 +50,12 @@ tweaks and the DRO strength are rebuilt in the browser itself
 the `lookCalibration` block every profile carries, pinned to the worker's
 numbers by `tests/test_look_rebuild.py`'s fixture), so a drag redraws one frame
 behind the finger. DRO rides that same route because it is one scalar gain per
-pixel, and a scalar commutes with the matrix. What travels with the profile is
-a gain table plus the engine's 8×6×14 bilateral grid, which the shader
-interpolates to recover the local log mean the gain is indexed by.
+pixel, and a scalar commutes with the matrix's 3x3 (not with its quadratic
+lift or with SSCS's highlight threshold, but both act where DRO's gain is
+near 1). What
+travels with the profile is a gain table plus the engine's 8×6×14 bilateral
+grid, which the shader interpolates to recover the local log mean the gain is
+indexed by.
 
 Layered LRU caches make slider-driven re-requests cheap: camera-RGB per
 (source, size, denoise) → re-applying a DCP skips the RAW decode; final linear
