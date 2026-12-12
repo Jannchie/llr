@@ -60,6 +60,7 @@ import { useHistogram } from "./composables/useHistogram";
 import { renderPlan, useExport, type ExportFile, type ExportPlan } from "./composables/useExport";
 import { useAssistant, modelKey, THINKING_LEVELS, type AssistantTool, type ToolContent, type TurnUsage } from "./composables/useAssistant";
 import { binImageThrough, binRgba, measureHint, measureHistogram, measurePixels } from "./rendering/histogram";
+import { REGION_MIN, parseRegion, regionPixels, samplePoints, type PointSample, type Region } from "./assistantRegion";
 import ModelSettings from "./components/ModelSettings.vue";
 import AssistantMessage from "./components/AssistantMessage.vue";
 import ChatIcon, { type ChatIconName } from "./components/ChatIcon.vue";
@@ -2963,23 +2964,27 @@ function describeSnapshot(s: NormalizedSnapshot, f: AssistantFrame): unknown {
 // or history. Borrows the preview renderer for one draw: window off, scale set
 // from the target size, the snapshot's own curve LUT uploaded; then bakedBasic
 // is dropped so the next frame rebakes the live LUT and puts the view back.
-function renderFrame(s: NormalizedSnapshot | null, maxEdge: number, matte?: string): PipelineRenderer {
+// With `region`, only that window of the frame, at up to the decode's own
+// pixels: the assistant's closer look, which leaves the crop alone.
+type FrameView = { matte?: string; region?: Region | null };
+function renderFrame(s: NormalizedSnapshot | null, maxEdge: number, { matte, region }: FrameView = {}): PipelineRenderer {
   requireImage();
   if (!webglRenderer) throw new Error("WebGL renderer unavailable");
   const b: ReadonlySet<BypassKey> = s ? new Set(s.bypass) : bypass;
   webglRenderer.uploadCurveLUT(buildToneCurveLUT(
     b.has("curve") ? defaultToneCurve() : (s?.curve ?? toneCurve.value),
     currentBasic(effectiveRecipe(s?.recipe ?? recipe, b))));
-  webglRenderer.setViewWindow(null);
-  webglRenderer.setPreviewScale(maxEdge / Math.max(imageW.value, imageH.value));
+  const win = region ? regionPixels(region, imageW.value, imageH.value) : null;
+  webglRenderer.setViewWindow(win);
+  webglRenderer.setPreviewScale(maxEdge / Math.max(win?.w ?? imageW.value, win?.h ?? imageH.value));
   webglRenderer.draw(buildPipelineParams(s ?? undefined, { matte: matte ?? null }));
   bakedBasic = null;
   scheduleWebGLDraw();
   return webglRenderer;
 }
 
-async function captureFrame(s: NormalizedSnapshot | null, maxEdge: number, matte?: string): Promise<Blob> {
-  return renderFrame(s, maxEdge, matte).toBlob("image/jpeg", 0.85);
+async function captureFrame(s: NormalizedSnapshot | null, maxEdge: number, view?: FrameView): Promise<Blob> {
+  return renderFrame(s, maxEdge, view).toBlob("image/jpeg", 0.85);
 }
 
 // ── Edited preview ──
@@ -3031,18 +3036,9 @@ async function blobToBase64(blob: Blob): Promise<string> {
   return btoa(bin);
 }
 
-// Before/after side by side on one canvas, labels burnt in, the way a person
-// would flick hold-to-compare — the model gets both halves in one look.
-function compareFrames(before: NormalizedSnapshot, halfEdge = 512): Promise<Blob> {
-  return sideBySide(captureFrame(before, halfEdge), captureFrame(null, halfEdge), ["before", "after"]);
-}
-
-// The photo next to one mask's matte (white = the adjustment applies in
-// full), so the model can check a selection before it trusts it.
-function matteFrames(maskId: string, halfEdge = 512): Promise<Blob> {
-  return sideBySide(captureFrame(null, halfEdge), captureFrame(null, halfEdge, maskId), ["photo", "mask"]);
-}
-
+// Two renders side by side on one canvas, labels burnt in: before and after
+// the way a person would flick hold-to-compare, or the photo next to one
+// mask's matte — the model gets both halves in one look.
 async function sideBySide(left: Promise<Blob>, right: Promise<Blob>, [leftLabel, rightLabel]: readonly [string, string]): Promise<Blob> {
   const [a, b] = await Promise.all([left, right].map(p => p.then(createImageBitmap)));
   const gap = 4;
@@ -3135,10 +3131,14 @@ async function editOf(t: AssistantTarget): Promise<NormalizedSnapshot> {
   if (t.live) return captureSnapshot();
   return (await snapshotFor(t.id)) ?? defaultSnapshot(t.frame.name);
 }
+// The photo of a tool call, rendered: `s`, or its current edit for null.
+async function targetFrame(t: AssistantTarget, s: NormalizedSnapshot | null, maxEdge: number, view?: FrameView): Promise<Blob> {
+  return t.live ? captureFrame(s, maxEdge, view) : renderSnapshot(t.id, s ?? await editOf(t), maxEdge, view);
+}
 
-// measure for a photo rendered off-screen: the same numbers, read off the
-// JPEG instead of the renderer's own histogram pass.
-async function measureBlob(blob: Blob): Promise<unknown> {
+// A rendered JPEG's pixels, top-down RGBA: what the tools that read numbers
+// get for a photo rendered off-screen, in place of the renderer's read-back.
+async function blobPixels(blob: Blob): Promise<{ w: number; h: number; data: Uint8ClampedArray }> {
   const bmp = await createImageBitmap(blob);
   const cvs = document.createElement("canvas");
   cvs.width = bmp.width;
@@ -3146,21 +3146,38 @@ async function measureBlob(blob: Blob): Promise<unknown> {
   const ctx = cvs.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("2D context unavailable");
   ctx.drawImage(bmp, 0, 0);
-  const { data } = ctx.getImageData(0, 0, bmp.width, bmp.height);
-  const m = measureHistogram(binRgba(data));
-  const hint = measureHint(m);
-  return { ...m, ...measurePixels(data, bmp.width, bmp.height), ...(hint ? { hint } : {}) };
+  return { w: bmp.width, h: bmp.height, data: ctx.getImageData(0, 0, bmp.width, bmp.height).data };
 }
 
-async function measureFrame(): Promise<unknown> {
-  const renderer = renderFrame(null, 256);
-  const { w, h, data } = renderer.readFrame();
-  const m = measureHistogram(await renderer.readHistogram());
+// What measure reports for a frame's pixels; `bins` when something better
+// than those pixels binned them.
+function measureRgba({ w, h, data }: { w: number; h: number; data: Uint8ClampedArray }, bins = binRgba(data)): unknown {
+  const m = measureHistogram(bins);
   const hint = measureHint(m);
   return { ...m, ...measurePixels(data, w, h), ...(hint ? { hint } : {}) };
 }
 
+// The open photo's whole frame takes the renderer's own histogram pass. That
+// pass bins the whole frame whatever the window (setViewWindow), so a region
+// is binned from the pixels just drawn — as a photo rendered off-screen is,
+// from its JPEG.
+async function measureFrame(region: Region | null): Promise<unknown> {
+  const renderer = renderFrame(null, 256, { region });
+  return measureRgba(renderer.readFrame(), region ? undefined : await renderer.readHistogram());
+}
+
+// The frame the `sample` tool reads its points off: large enough that a point
+// lands on what the model saw there, small enough to read back at once.
+const SAMPLE_EDGE = 1024;
+const SAMPLE_MAX_POINTS = 16;
+
 const num = (min: number, max: number, description?: string) => ({ type: "number", minimum: min, maximum: max, ...(description ? { description } : {}) });
+const REGION_SCHEMA = {
+  type: "object",
+  description: "Only this part of the photo, enlarged — for a closer look at detail, noise, an edge, a face. x,y is its top-left corner and w,h its size, as fractions of the picture view_image returns (0,0 is the top-left). Omit for the whole frame.",
+  properties: { x: num(0, 1), y: num(0, 1), w: num(REGION_MIN, 1), h: num(REGION_MIN, 1) },
+  required: ["x", "y", "w", "h"],
+};
 const HSL_BAND_SCHEMA = { type: "object", properties: { hue: num(-100, 100), sat: num(-100, 100), lum: num(-100, 100) } };
 const GRADING_BAND_SCHEMA = { type: "object", properties: { hue: num(-180, 180, "sRGB hue: 0 red, 30 orange, 60 yellow, 120 green, 180 cyan/teal, -120 blue, -60 magenta"), sat: num(0, 100, "strength; 0 = no tint") } };
 const POINTS_SCHEMA = { type: "array", description: "Point curve, 2+ points with x,y in 0..1 sorted by x (identity is [{x:0,y:0},{x:1,y:1}])", items: { type: "object", properties: { x: num(0, 1), y: num(0, 1) }, required: ["x", "y"] } };
@@ -3408,47 +3425,73 @@ const imageContent = async (blob: Promise<Blob>): Promise<ToolContent[]> => [{ t
 const assistantTools: Record<string, AssistantTool> = {
   view_image: {
     role: "inspect",
-    description: "Render the photo with the current edit and return it as a JPEG (long edge ~768px). This is for the first look; prefer compare after set_edit.",
-    parameters: { type: "object", properties: {} },
-    run: async (_args, scope) => {
+    description: "Render the photo with the current edit and return it as a JPEG (long edge ~768px). This is for the first look; prefer compare after set_edit. `region` returns only that part, enlarged.",
+    parameters: { type: "object", properties: { region: REGION_SCHEMA } },
+    run: async (args, scope) => {
       const t = targetOf(scope);
-      return imageContent(t.live ? captureFrame(null, 768) : renderSnapshot(t.id, await editOf(t), 768));
+      const region = parseRegion(args?.region);
+      return imageContent(targetFrame(t, null, 768, { region }));
     },
   },
   compare: {
     role: "inspect",
-    description: "Before/after side by side (two ~512px halves, labelled). Call it after set_edit to judge the change: too much, too little, anything clipped? `against` picks the before: the edit when this turn started (default) or the edit just before your last set_edit.",
-    parameters: { type: "object", properties: { against: { type: "string", enum: ["turn_start", "previous_edit"] } } },
+    description: "Before/after side by side (two ~512px halves, labelled). Call it after set_edit to judge the change: too much, too little, anything clipped? `against` picks the before: the edit when this turn started (default) or the edit just before your last set_edit. `region` compares only that part, enlarged.",
+    parameters: { type: "object", properties: { against: { type: "string", enum: ["turn_start", "previous_edit"] }, region: REGION_SCHEMA } },
     run: async (args, scope) => {
       const t = targetOf(scope);
       const now = await editOf(t);
       const b = baselineOf(t.id, now);
       const before = args?.against === "previous_edit" ? b.edit : b.turn;
-      return imageContent(t.live ? compareFrames(before)
-        : sideBySide(renderSnapshot(t.id, before, 512), renderSnapshot(t.id, now, 512), ["before", "after"]));
+      const region = parseRegion(args?.region);
+      return imageContent(sideBySide(targetFrame(t, before, 512, { region }), targetFrame(t, null, 512, { region }), ["before", "after"]));
     },
   },
   // No role: seeing the matte is not seeing the result, so the API's
   // "you changed the edit but did not look" nudge still counts a compare owed.
   view_mask: {
-    description: "The photo next to one mask's matte (white = selected in full, black = untouched). Call it after adding or changing a mask to check the selection covers what you meant — the sky and not the white wall, the face and not the hand — before judging its adjustments with compare. `index` is the mask's position in get_edit's list (0-based; default: the last one).",
-    parameters: { type: "object", properties: { index: { type: "integer", minimum: 0 } } },
+    description: "The photo next to one mask's matte (white = selected in full, black = untouched). Call it after adding or changing a mask to check the selection covers what you meant — the sky and not the white wall, the face and not the hand — before judging its adjustments with compare. `index` is the mask's position in get_edit's list (0-based; default: the last one). `region` shows only that part, enlarged — for the matte's edge.",
+    parameters: { type: "object", properties: { index: { type: "integer", minimum: 0 }, region: REGION_SCHEMA } },
     run: async (args, scope) => {
       const t = targetOf(scope);
       const s = await editOf(t);
       if (!s.masks.length) throw new Error("no masks");
       const g = s.masks[Math.trunc(numOr(args?.index, s.masks.length - 1, 0, s.masks.length - 1))];
-      return imageContent(t.live ? matteFrames(g.id)
-        : sideBySide(renderSnapshot(t.id, s, 512), renderSnapshot(t.id, s, 512, g.id), ["photo", "mask"]));
+      const region = parseRegion(args?.region);
+      return imageContent(sideBySide(targetFrame(t, null, 512, { region }), targetFrame(t, null, 512, { matte: g.id, region }), ["photo", "mask"]));
     },
   },
   measure: {
     role: "inspect",
-    description: "Numbers about the current render, display-encoded 0..255: luminance percentiles and mean, clipped shadow/highlight percentages with the railed channels, mean luminance of the top/middle/bottom thirds, mean chroma, and a hint when something trips a threshold.",
-    parameters: { type: "object", properties: {} },
-    run: async (_args, scope) => {
+    description: "Numbers about the current render, display-encoded 0..255: luminance percentiles and mean, clipped shadow/highlight percentages with the railed channels, mean luminance of the top/middle/bottom thirds, mean chroma, and a hint when something trips a threshold. `region` measures only that part — how bright a face is, whether the sky clips.",
+    parameters: { type: "object", properties: { region: REGION_SCHEMA } },
+    run: async (args, scope) => {
       const t = targetOf(scope);
-      return textContent(t.live ? await measureFrame() : await measureBlob(await renderSnapshot(t.id, await editOf(t), 256)));
+      const region = parseRegion(args?.region);
+      const m = t.live ? await measureFrame(region) : measureRgba(await blobPixels(await renderSnapshot(t.id, await editOf(t), 256, { region })));
+      return textContent(region ? { region, ...(m as object) } : m);
+    },
+  },
+  // No role, like view_mask: a few points are not the result.
+  sample: {
+    description: "The colour at points of the current render, display-encoded 0..255: for each point the mean r,g,b over a small disc, its luminance, and its chroma ((max-min)/255; 0 is a neutral grey). Use it to check a neutral for a colour cast (r, g and b come out equal once the white balance is right), to read a skin tone, or to see whether one spot clips. x,y are fractions of the picture view_image returns (0,0 is the top-left); `radius` is the disc's, as a fraction of the long edge (default 0.01).",
+    parameters: {
+      type: "object",
+      properties: {
+        points: { type: "array", minItems: 1, maxItems: SAMPLE_MAX_POINTS, items: { type: "object", properties: { x: num(0, 1), y: num(0, 1) }, required: ["x", "y"] } },
+        radius: num(0, 0.1),
+      },
+      required: ["points"],
+    },
+    run: async (args, scope) => {
+      const t = targetOf(scope);
+      const points = (Array.isArray(args?.points) ? args.points as unknown[] : [])
+        .filter((p): p is { x: number; y: number } => !!p && typeof p === "object"
+          && Number.isFinite((p as { x?: unknown }).x) && Number.isFinite((p as { y?: unknown }).y))
+        .slice(0, SAMPLE_MAX_POINTS);
+      if (!points.length) throw new Error("Give `points` as [{x, y}], fractions of the picture");
+      const { w, h, data } = t.live ? renderFrame(null, SAMPLE_EDGE).readFrame()
+        : await blobPixels(await renderSnapshot(t.id, await editOf(t), SAMPLE_EDGE));
+      return textContent({ points: samplePoints(data, w, h, points, numOr(args?.radius, 0.01, 0, 0.1)) });
     },
   },
   get_edit: {
@@ -3499,6 +3542,8 @@ function assistantSystemPrompt(): string {
     "You are the editing assistant inside LLR, a RAW photo editor with Lightroom-style controls. The user has a photo open; you edit it by calling tools. Every change shows up live and can be undone, so act rather than ask when the request is clear enough to try.",
     "",
     "How to work: see the photo before you change it (view_image, and get_edit for the current values), and see the result before you finish (compare; measure when clipping or levels matter). An edit you have not looked at is not done. Group related controls into one set_edit and judge them together; take another round only when compare shows the intent missed — too little, too much, or a side effect. A small, precise ask (\"a bit warmer\") usually needs one round; a whole look may need a few.",
+    "",
+    "A closer look: view_image, compare, view_mask and measure take a `region` — a window of the picture, enlarged — for whatever the whole frame is too small to show (noise, sharpening, a mask's edge, a face) or should be measured on its own (the sky, the subject). sample reads the colour at points. Never change the crop to look at something: the crop is the user's framing, and it changes only when they ask for a different one.",
     "",
     "Order: exposure first, then the fine-tuning. When the request touches overall brightness or asks for a general improvement or a look, make the first set_edit exposure alone, and look at it (compare, and measure for clipping) until the overall brightness is right — the midtones where they should sit, with highlights, shadows, whites and blacks left for later. Only then fine-tune on top of it: highlights and shadows to recover the ends, whites and blacks to set the range, contrast, then white balance and colour. Every other tonal control is judged against the overall brightness, so moving exposure afterwards undoes that judgement; and a frame that is simply too dark or too bright is fixed by exposure, not by pushing shadows or highlights to their limits. Skip the exposure step when the ask has nothing to do with brightness (a crop, \"a bit warmer\", one colour).",
     "",
@@ -3626,7 +3671,7 @@ watch(chatEntries, () => {
 watch(modelSettingsOpen, open => { if (open) refreshChatCatalog(); });
 // The icon says what kind of thing the call is before the name is read; the
 // state's icon replaces it when the state is the thing worth noticing.
-const TOOL_ICONS: Record<string, ChatIconName> = { view_image: "eye", get_edit: "list", set_edit: "adjust", compare: "columns", measure: "chart" };
+const TOOL_ICONS: Record<string, ChatIconName> = { view_image: "eye", get_edit: "list", set_edit: "adjust", compare: "columns", measure: "chart", sample: "chart" };
 function toolIcon(e: { name: string; done: boolean; error?: string }): ChatIconName {
   return !e.done ? "loader" : e.error ? "alert" : TOOL_ICONS[e.name] ?? "tool";
 }
@@ -3653,6 +3698,10 @@ function toolDetail(entry: { name: string; result?: ToolContent[] }): { image?: 
   if (entry.name === "set_edit") {
     const changed = Object.entries((parsed.changed ?? {}) as Record<string, { from: unknown; to: unknown }>);
     return { lines: changed.length ? changed.map(([k, d]) => `${k} ${fmt(d.from, k)} → ${fmt(d.to, k)}`) : [String(parsed.note ?? "")] };
+  }
+  if (entry.name === "sample") {
+    const points = (Array.isArray(parsed.points) ? parsed.points : []) as PointSample[];
+    return { rows: points.map(p => [`${fmt(p.x)}, ${fmt(p.y)}`, `${p.rgb.join(" ")} · ${p.luminance}`]) };
   }
   if (entry.name === "measure") {
     const rows: [string, string][] = [];
@@ -3788,10 +3837,17 @@ async function runPreviewQueue(): Promise<void> {
   }
 }
 
-/** Render a photo's snapshot off-screen at `maxEdge` (another photo than the open one). */
-async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number, matte?: string): Promise<Blob> {
-  const plan = { ...await offscreenPlan(id, settings, matte), decode: { halfSize: true, maxSize: 2048 } };
-  return (await renderPlan(plan, { maxEdge, quality: 0.85 })).blob;
+// The off-screen decode's long edge: as much of a photo that is not open as
+// there is to look at.
+const OFFSCREEN_EDGE = 2048;
+
+/**
+ * Render a photo's snapshot off-screen at `maxEdge` (another photo than the
+ * open one); with a `region`, only that window of it, like renderFrame.
+ */
+async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number, { matte, region }: FrameView = {}): Promise<Blob> {
+  const plan = { ...await offscreenPlan(id, settings, matte), decode: { halfSize: true, maxSize: OFFSCREEN_EDGE } };
+  return (await renderPlan(plan, { maxEdge, quality: 0.85, window: region })).blob;
 }
 
 /**
@@ -3803,7 +3859,7 @@ async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge:
 async function offscreenPlan(id: string, settings: NormalizedSnapshot, matte?: string): Promise<ExportPlan> {
   const off = new Set(settings.bypass);
   const body: LinearRequest = {
-    sourceId: id, halfSize: true, maxSize: 2048, purpose: "export",
+    sourceId: id, halfSize: true, maxSize: OFFSCREEN_EDGE, purpose: "export",
     profileId: settings.profile, dcpCode: settings.dcp, denoise: denoisePayload(settings.denoise),
     ...lookRequest(settings, off.has("look")), erase: eraseWire(settings.erase),
   };

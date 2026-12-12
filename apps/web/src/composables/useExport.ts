@@ -2,6 +2,7 @@ import { ref, type Ref } from "vue";
 import { PipelineRenderer, parseDcpTables, type EditParams, type ProfileCurve } from "../rendering/pipeline-renderer";
 import { API, fetchLinear, type DenoisePayload, type LinearMeta, type LinearRequest } from "../api";
 import { t } from "../i18n";
+import { regionPixels, type Region } from "../assistantRegion";
 import { fitLongEdge } from "../rendering/crop";
 import type { RelightGeometry } from "../rendering/relight";
 
@@ -27,6 +28,10 @@ export interface RenderOutput {
   quality: number;
   /** Render at most this large (a small rendering of a photo that is not open). */
   maxEdge?: number;
+  /** Only this window of the frame, rendered at the decode's own pixels and
+   * scaled down to `maxEdge` — a closer look, where the neighbourhood stages
+   * should see what an export would. */
+  window?: Region | null;
   /** Scale the finished full-size render down to this long edge (an export's size). */
   longEdge?: number;
   /** The file's colour space; absent keeps this screen's (the plan's params). */
@@ -120,10 +125,12 @@ export async function renderPlan(plan: ExportPlan, out: RenderOutput): Promise<{
     renderer.uploadRelightGeometry(plan.relightGeometry);
     plan.prepare?.(renderer, params);
     const frame = plan.output(meta);
-    const [width, height] = fitLongEdge(frame.width, frame.height, out.maxEdge ?? 0);
+    const [width, height] = out.window ? [frame.width, frame.height] : fitLongEdge(frame.width, frame.height, out.maxEdge ?? 0);
     renderer.setOutput(width, height, frame.texXform, plan.background);
+    if (out.window) renderer.setViewWindow(regionPixels(out.window, width, height));
     renderer.draw(out.wideGamut === undefined ? params : { ...params, displayGamut: out.wideGamut ? 1 : 0 });
-    const blob = await renderer.toBlob("image/jpeg", out.quality, out.longEdge ?? 0);
+    // A window was rendered at the frame's own size: maxEdge applies to what came out.
+    const blob = await renderer.toBlob("image/jpeg", out.quality, out.longEdge ?? (out.window ? out.maxEdge ?? 0 : 0));
     return { blob, wideGamut: renderer.outputColorSpace === "display-p3" };
   } finally {
     renderer?.destroy();
