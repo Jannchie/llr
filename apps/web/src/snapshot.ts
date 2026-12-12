@@ -51,12 +51,20 @@ export type ProfileId = "standard" | "sony";
 
 // ── Denoise, grading ──
 
-// 50 for every slider: the camera's own position on the Sony filter, and
-// Edit's default. (Amount used to start at 100, which on a Sony frame renders
-// exactly as 50 — above it the engine changes the filter itself, which the
-// transcription cannot follow, so the strength holds at Auto's.)
+// Amount and colour NR start at the top of Edit's manual panel, not at its
+// Auto (50 / 5): on a Sony frame that is RawNR at its strongest, YNR on, and
+// Marble at its last stop — all reproduced (worker denoise.py, sony/lumanr.py,
+// sony-marble.ts). Auto leaves an ISO 4000 frame visibly grainier than the
+// camera's own JPEG; this lands on it (DSC00140: fine luma noise 3.60 against
+// the JPEG's 3.66 in the mid-tones, Auto 6.36). Edge NR stays at 50, its
+// neutral. On other cameras Auto is on and the amount is not read; only colour
+// NR reaches the wavelet filter.
+export const DENOISE_DEFAULT_AMOUNT = 100;
+export const DENOISE_DEFAULT_CHROMA = 100;
+export const DENOISE_DEFAULT_EDGE = 50;
 export const defaultDenoise = () => ({
-  enabled: true, auto: true, amount: 50, edge: 50, chroma: 50,
+  enabled: true, auto: true,
+  amount: DENOISE_DEFAULT_AMOUNT, edge: DENOISE_DEFAULT_EDGE, chroma: DENOISE_DEFAULT_CHROMA,
 });
 export type DenoiseState = ReturnType<typeof defaultDenoise>;
 

@@ -45,6 +45,7 @@ import { useCropEditor } from "./composables/useCropEditor";
 import {
   DRO_AUTO, LOOK_SCALE, defaultDenoise, defaultGrading, defaultRecipe, defaultSnapshot, normalizeSnapshot, sameSnapshot, sameSnapshotField,
   type BypassKey, type DenoiseState, type GroupTitle, type NormalizedSnapshot, type ProfileId, type Recipe, type RecipeKey, type Snapshot,
+  DENOISE_DEFAULT_AMOUNT, DENOISE_DEFAULT_CHROMA, DENOISE_DEFAULT_EDGE,
 } from "./snapshot";
 import { useMaskEditor } from "./composables/useMaskEditor";
 import { useEraseEditor } from "./composables/useEraseEditor";
@@ -4792,7 +4793,7 @@ const vWheelAdjust = {
           </label>
         </div>
         <SliderRow v-show="denoise.enabled && !denoiseAuto" v-model="denoise.amount" style="margin-top: 6px;"
-          :label="t('detail.amount')" input-id="denoise-amount" :min="0" :max="100" :reset-value="50" />
+          :label="t('detail.amount')" input-id="denoise-amount" :min="0" :max="100" :reset-value="DENOISE_DEFAULT_AMOUNT" />
         <!-- 50 is neutral for both: the camera's own detail-restore value, and
              the tuned chroma threshold. Reset therefore goes to 50, not 100. -->
         <!-- Color NR shows where it reaches the pixels: on frames whose RAW
@@ -4804,11 +4805,11 @@ const vWheelAdjust = {
              greys the slider out, so it hides. The value is kept either way, so
              it comes back if the frame changes. -->
         <SliderRow v-show="denoise.enabled && (denoiseUsesChroma || sonyDenoiser)" v-model="denoise.chroma" style="margin-top: 6px;"
-          :label="t('detail.chromaNr')" input-id="denoise-chroma" :min="0" :max="100" :reset-value="50" />
+          :label="t('detail.chromaNr')" input-id="denoise-chroma" :min="0" :max="100" :reset-value="DENOISE_DEFAULT_CHROMA" />
         <!-- Greyed out in Auto in Edit too: Auto is the manual panel at its
              defaults, and the worker takes the neutral value for it. -->
         <SliderRow v-show="denoise.enabled && !denoiseAuto" v-model="denoise.edge" style="margin-top: 6px;"
-          :label="t('detail.edgeNr')" input-id="denoise-edge" :min="0" :max="100" :reset-value="50" />
+          :label="t('detail.edgeNr')" input-id="denoise-edge" :min="0" :max="100" :reset-value="DENOISE_DEFAULT_EDGE" />
       </section>
 
       <section class="panel" v-if="editTab === 'color' && activeSource" :class="{ 'is-off': isBypassed('hsl') }">
