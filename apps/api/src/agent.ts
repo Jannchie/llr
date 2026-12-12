@@ -138,6 +138,12 @@ function getSession(id: string, init: { model: Model<Api>; systemPrompt: string 
         initialState: { model: init.model, systemPrompt: init.systemPrompt },
         streamFn: models.streamSimple.bind(models),
         sessionId: id,
+        // One tool call at a time, in the order the model wrote them: the
+        // loop's default runs a message's calls in parallel, and every tool
+        // here acts on the one photo the browser holds. A compare written
+        // after a set_edit in the same message would otherwise start while
+        // the edit is still landing and render the photo as it was.
+        toolExecution: "sequential",
       }),
       pending: new Map(), lastUsed: Date.now(), prompt: init.systemPrompt,
     };
