@@ -400,8 +400,8 @@ def run_daemon(root: Path) -> None:
     sys.stderr.write("llr-worker daemon ready\n")
     sys.stderr.flush()
     threading.Thread(target=_warm_kernels, name="kernel-warmup", daemon=True).start()
-    # Exiting the `with` block waits for all in-flight tasks after stdin EOF.
-    with ThreadPoolExecutor(max_workers=DAEMON_MAX_WORKERS) as executor:
+    executor = ThreadPoolExecutor(max_workers=DAEMON_MAX_WORKERS)
+    try:
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:
@@ -412,6 +412,19 @@ def run_daemon(root: Path) -> None:
                 emit_response({"id": None, "ok": False, "error": f"invalid JSON: {error}"})
                 continue
             executor.submit(daemon_worker, request, root)
+    except KeyboardInterrupt:
+        pass
+    # stdin closed: the API is stopping, or died and took the pipe with it.
+    # Either way nobody will read another answer, so in-flight work is
+    # abandoned rather than waited on — a full-res export could otherwise hold
+    # this process (and its GPU host) for a minute after the API is gone.
+    executor.shutdown(wait=False, cancel_futures=True)
+    # Only if something started it: importing it here would start its reaper.
+    host_module = sys.modules.get(f"{__package__}.gpu_host")
+    if host_module is not None:
+        host_module.HOST.stop()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 def daemon_worker(request: dict[str, Any], root: Path) -> None:

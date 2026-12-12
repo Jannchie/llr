@@ -47,9 +47,11 @@ pnpm dev   # starts @llr/api (port 41190) + @llr/web (vite, port 5173 or next fr
 
 ## Gotchas
 
-- Stopping `pnpm dev` can leave the API (`tsx src/index.ts`) and worker daemon alive,
-  holding port 41190 → next start dies with EADDRINUSE. `pkill -f "tsx src/index.ts";
-  pkill -f "llr-worker daemon"` before relaunching.
+- `pnpm dev` is `scripts/dev.mjs`: the API and Vite as direct children over IPC. Ctrl+C,
+  or killing the launcher outright, stops both, the worker and its GPU host with them
+  (each child exits when the launcher's IPC channel closes; the worker on stdin EOF).
+  A second instance: `PORT=41191 LLR_API_URL=http://localhost:41191 node scripts/dev.mjs
+  --port 41199 --strictPort` (extra args go to Vite).
 - Run `pnpm dev` from the repo root — the shell cwd persists between Bash calls, and
   from `apps/web` it silently starts only Vite (API missing → decode hangs on proxy
   ECONNREFUSED).

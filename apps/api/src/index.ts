@@ -26,6 +26,7 @@ import {
 } from "./agent.js";
 import { writeDailyBackup } from "./catalog-backup.js";
 import { markRemoved, sweepSessions } from "./sweep.js";
+import { killTree } from "./process-tree.js";
 import { Catalog, CatalogError, ROOT_FOLDER_ID, type PhotoMeta, type PhotoRow } from "./catalog.js";
 import {
   FOLDER_ID,
@@ -70,12 +71,33 @@ const backupsRoot = resolve(cacheRoot, "backups");
 const catalog = new Catalog(resolve(cacheRoot, "catalog.db"), backupsRoot);
 // Provider keys saved from the assistant's settings (credentials.ts).
 openCredentials(resolve(cacheRoot, "credentials.json"));
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.once(signal, () => {
-    catalog.close(); // checkpoints the WAL so the next open starts clean
-    process.exit(0);
-  });
+// One way out, whatever asked for it: stop listening (and drop keep-alive
+// sockets, which would otherwise hold the port open), stop the worker tree,
+// checkpoint the catalog, exit. A watchdog makes sure a step that hangs cannot
+// keep the port. The triggers: a signal (SIGBREAK and SIGHUP are what Windows
+// delivers for Ctrl+Break and a closed console); the dev launcher's request
+// over IPC (scripts/dev.mjs — on Windows a "signal" sent to a child is a hard
+// kill, so it asks instead); and that IPC channel closing, which is how a
+// launcher that was itself killed outright still takes this process with it.
+let shuttingDown = false;
+async function shutdown(reason: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Shutting down (${reason})`);
+  setTimeout(() => process.exit(1), 8000).unref();
+  server.close();
+  server.closeAllConnections();
+  await daemon.stop();
+  catalog.close(); // checkpoints the WAL so the next open starts clean
+  process.exit(0);
 }
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] as const) {
+  process.on(signal, () => void shutdown(signal));
+}
+process.on("message", (message) => {
+  if ((message as { type?: unknown } | null)?.type === "llr:shutdown") void shutdown("launcher");
+});
+process.on("disconnect", () => void shutdown("launcher gone"));
 // Upload formats the worker can decode: RAW via LibRaw, plus plain images
 // (jpg/png/tiff) via Pillow. Broader than the worker's RAW_EXTENSIONS, which
 // answers "is this a RAW file", not "can we ingest it".
@@ -815,6 +837,24 @@ class WorkerDaemon {
 
   constructor(cwd: string) {
     this.cwd = cwd;
+  }
+
+  /**
+   * Stop the daemon for good: close its stdin — the worker exits on EOF,
+   * taking its GPU host with it — and give it `graceMs` to do so before the
+   * whole tree is killed. On Windows a plain kill() would reach only `uv`, so
+   * the tree goes by taskkill.
+   */
+  async stop(graceMs = 3000): Promise<void> {
+    const child = this.child;
+    this.child = null;
+    if (!child || child.exitCode !== null) return;
+    const exited = new Promise<void>((done) => child.once("exit", () => done()));
+    child.stdin.end();
+    const timer = new Promise<"timeout">((done) => setTimeout(() => done("timeout"), graceMs).unref());
+    if (await Promise.race([exited, timer]) !== "timeout") return;
+    killTree(child.pid);
+    await Promise.race([exited, new Promise((done) => setTimeout(done, 2000).unref())]);
   }
 
   outstanding(command: string): number {
