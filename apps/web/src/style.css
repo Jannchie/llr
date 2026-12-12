@@ -3036,8 +3036,7 @@ input[type="range"]:focus::-moz-range-thumb {
   align-items: flex-start;
   gap: 8px;
   background: var(--accent-soft);
-  border-left: 2px solid var(--accent);
-  border-radius: 0 var(--radius) var(--radius) 0;
+  border-radius: var(--radius);
   padding: 6px 10px;
 }
 
@@ -3387,7 +3386,7 @@ input[type="range"]:focus::-moz-range-thumb {
 
 /* The step drawn on the canvas while the pointer rests on it. */
 .history-step.is-previewing {
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .history-step.is-undone {
