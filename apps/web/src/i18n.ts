@@ -184,6 +184,8 @@ const en = {
   "history.start": "Open",
   "history.edit": "Edit",
   "history.assistant": "Assistant",
+  "history.revert": "Revert this step only",
+  "history.reverted": "Reverted",
 
   // Assistant
   "panel.assistant": "Assistant",
@@ -765,6 +767,8 @@ const zh: Record<MessageKey, string> = {
   "history.start": "打开",
   "history.edit": "编辑",
   "history.assistant": "助手",
+  "history.revert": "只回退这一步",
+  "history.reverted": "回退",
 
   // Assistant
   "panel.assistant": "助手",

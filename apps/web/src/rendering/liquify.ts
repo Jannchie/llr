@@ -357,7 +357,7 @@ export class LiquifyBuilder {
 
 /** Same stroke settings, and the same first `n` points (all of them by default,
  * which then must be all of `b`'s too). */
-function sameStroke(a: LiquifyStroke, b: LiquifyStroke, n?: number): boolean {
+export function sameStroke(a: LiquifyStroke, b: LiquifyStroke, n?: number): boolean {
   if (a === b) return true;
   if (a.mode !== b.mode || a.radius !== b.radius || a.strength !== b.strength) return false;
   const len = n ?? a.points.length;

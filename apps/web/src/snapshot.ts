@@ -6,10 +6,10 @@ import type { LookTweaks } from "./api";
 import { DEFAULT_ASPECT } from "./composables/useCropEditor";
 import { cloneCrop, defaultCrop, type CropState } from "./rendering/crop";
 import { defaultToneCurve, normalizeToneCurve, type ToneCurve } from "./rendering/curve";
-import { cloneErase, type EraseStroke } from "./rendering/erase";
-import { normalizeLiquify, sameLiquify, type LiquifyStroke } from "./rendering/liquify";
-import { cloneMasks, defaultAdjust, type MaskGroup } from "./rendering/masks";
-import { cloneRelight, defaultRelight, type RelightState } from "./rendering/relight";
+import { cloneErase, ERASE_MAX_STROKES, type EraseStroke } from "./rendering/erase";
+import { LIQUIFY_MAX_STROKES, normalizeLiquify, sameLiquify, sameStroke, type LiquifyStroke } from "./rendering/liquify";
+import { cloneMasks, defaultAdjust, MASK_GROUPS, type MaskGroup } from "./rendering/masks";
+import { cloneRelight, defaultRelight, RELIGHT_MAX_LIGHTS, type RelightLight, type RelightState } from "./rendering/relight";
 
 // ── The Basic recipe ──
 
@@ -184,8 +184,10 @@ export function defaultSnapshot(name?: string): NormalizedSnapshot {
  */
 export function sameSnapshotField(k: keyof Snapshot, a: Snapshot, b: Snapshot): boolean {
   if (k === "liquify") return sameLiquify(a.liquify ?? [], b.liquify ?? []);
-  return JSON.stringify(a[k]) === JSON.stringify(b[k]);
+  return eq(a[k], b[k]);
 }
+
+const eq = (a: unknown, b: unknown): boolean => a === b || JSON.stringify(a) === JSON.stringify(b);
 
 /** Whether two snapshots are the same edit, field by field (sameSnapshotField). */
 export function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
@@ -235,4 +237,104 @@ export function normalizeSnapshot(stored: Snapshot): NormalizedSnapshot {
     relight: cloneRelight(stored.relight),
     bypass: [...(stored.bypass ?? [])],
   };
+}
+
+// ── Taking one step back out ──
+//
+// The history is a list of whole snapshots, so a step is the difference
+// between two neighbours. Taking one out of the middle puts back each thing it
+// changed — a slider, an HSL band, a mask, a stroke — wherever the edit still
+// holds what the step left there. What a later step changed again is that
+// step's now, and stays.
+
+/** `cur` with what the step did to it (`before` → `after`) taken back: `cur`
+ *  itself when that is nothing, so "did anything change" is an identity test. */
+type Revert<T> = (cur: T, before: T, after: T) => T;
+
+const whole = <T>(cur: T, before: T, after: T): T => (!eq(before, after) && eq(cur, after) ? before : cur);
+
+/** Key by key; `parts` names the keys that are reverted in finer pieces than whole. */
+function byKey<T extends object>(parts: { [K in keyof T]?: Revert<T[K]> } = {}): Revert<T> {
+  return (cur, before, after) => {
+    let out = cur;
+    for (const k of new Set([...Object.keys(before), ...Object.keys(after)]) as Set<keyof T>) {
+      const part: Revert<T[keyof T]> = parts[k] ?? whole;
+      const v = part(cur[k], before[k], after[k]);
+      if (v === cur[k]) continue;
+      if (out === cur) out = { ...cur };
+      // A key the step introduced goes back to being absent.
+      if (v === undefined) delete out[k]; else out[k] = v;
+    }
+    return out;
+  };
+}
+
+const unchanged = <T>(out: T[], cur: T[]): boolean => out.length === cur.length && out.every((v, i) => v === cur[i]);
+
+/** A fixed-length list, slot by slot (the HSL bands). */
+const bySlot = <T>(cur: T[], before: T[], after: T[]): T[] => {
+  const out = cur.map((v, i) => whole(v, before[i] as T, after[i] as T));
+  return unchanged(out, cur) ? cur : out;
+};
+
+/**
+ * A list of things that can be told apart (`same`: by id, or by being the same
+ * stroke). One the step added is dropped while it is still as the step left
+ * it; one it removed returns to where it was, unless the list is full; one it
+ * changed is reverted by `part`.
+ */
+function byItem<T>(same: (a: T, b: T) => boolean, max: number, part: Revert<T> = whole): Revert<T[]> {
+  return (cur, before, after) => {
+    // Neighbouring snapshots mostly hold the same things in the same places:
+    // look there before searching.
+    const find = (list: T[], x: T, i: number): T | undefined =>
+      (i < list.length && same(x, list[i] as T) ? list[i] : list.find(y => same(x, y)));
+    const out: T[] = [];
+    cur.forEach((c, i) => {
+      const b = find(before, c, i), a = find(after, c, i);
+      if (a === undefined) out.push(c);
+      else if (b === undefined) { if (!eq(c, a)) out.push(c); }
+      else out.push(part(c, b, a));
+    });
+    before.forEach((b, i) => {
+      if (find(after, b, i) === undefined && find(cur, b, i) === undefined && out.length < max) out.splice(Math.min(i, out.length), 0, b);
+    });
+    return unchanged(out, cur) ? cur : out;
+  };
+}
+
+const sameId = (a: { id: string }, b: { id: string }): boolean => a.id === b.id;
+
+const revertParts = byKey<NormalizedSnapshot>({
+  recipe: byKey(),
+  hslHue: bySlot, hslSat: bySlot, hslLum: bySlot,
+  grading: byKey(),
+  curve: byKey<ToneCurve>({ parametric: byKey() }),
+  denoise: byKey(),
+  look: (cur, before, after) => (cur && before && after ? byKey<LookTweaks>()(cur, before, after) : whole(cur, before, after)),
+  masks: byItem<MaskGroup>(sameId, MASK_GROUPS, byKey<MaskGroup>({ adjust: byKey() })),
+  erase: byItem<EraseStroke>(sameId, ERASE_MAX_STROKES),
+  // Strokes carry no id: they are the same objects from one snapshot to the
+  // next, or the same numbers in a record stored before they were shared.
+  liquify: byItem<LiquifyStroke>(sameStroke, LIQUIFY_MAX_STROKES),
+  relight: byKey<RelightState>({ lights: byItem<RelightLight>(sameId, RELIGHT_MAX_LIGHTS, byKey()) }),
+  bypass: byItem<BypassKey>((a, b) => a === b, Infinity),
+});
+
+/**
+ * `current` with the step `before` → `after` taken back out of it, or null
+ * when nothing of that step is left to take back (every change it made has
+ * been changed again since, or it changed nothing).
+ *
+ * The result shares objects with all three arguments; normalizeSnapshot (as
+ * setEditState applies it) makes it safe to put into reactive state.
+ */
+export function revertStep(current: NormalizedSnapshot, before: NormalizedSnapshot, after: NormalizedSnapshot): NormalizedSnapshot | null {
+  // The aspect lock describes the crop box. Where the step moved the box and
+  // the box has been moved again since, the lock is no longer the step's
+  // either: put back alone, it would have the next drag reshape a box drawn
+  // under another.
+  const lockStays = !eq(before.crop, after.crop) && !eq(current.crop, after.crop);
+  const out = revertParts(current, lockStays ? { ...before, aspect: after.aspect } : before, after);
+  return out === current ? null : out;
 }

@@ -3408,6 +3408,58 @@ input[type="range"]:focus::-moz-range-thumb {
   color: var(--accent);
 }
 
+/* Taking one step back out: a button over the row's right end, where the row
+   keeps room for it so the caption does not shift when it appears. */
+.history-row {
+  position: relative;
+}
+
+.history-row .history-step {
+  padding-right: 32px;
+}
+
+/* The row stays lit while the pointer is on its button. */
+.history-row:hover .history-step:not(.is-current) {
+  background: var(--card-hover);
+  color: var(--text);
+}
+
+.history-revert {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  transform: translateY(-50%);
+  transition: color 120ms, background 120ms, opacity 120ms;
+}
+
+.history-revert svg {
+  width: 14px;
+  height: 14px;
+}
+
+.history-revert:hover {
+  color: var(--text);
+  background: var(--sep-strong);
+}
+
+@media (hover: hover) {
+  .history-revert {
+    opacity: 0;
+  }
+
+  .history-row:hover .history-revert,
+  .history-revert:focus-visible {
+    opacity: 1;
+  }
+}
+
 /* ---------- Recipes ---------- */
 
 .recipe-actions {
