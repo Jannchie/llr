@@ -3036,8 +3036,7 @@ input[type="range"]:focus::-moz-range-thumb {
   align-items: flex-start;
   gap: 8px;
   background: var(--accent-soft);
-  border-left: 2px solid var(--accent);
-  border-radius: 0 var(--radius) var(--radius) 0;
+  border-radius: var(--radius);
   padding: 6px 10px;
 }
 
@@ -3387,7 +3386,7 @@ input[type="range"]:focus::-moz-range-thumb {
 
 /* The step drawn on the canvas while the pointer rests on it. */
 .history-step.is-previewing {
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .history-step.is-undone {
@@ -3407,6 +3406,58 @@ input[type="range"]:focus::-moz-range-thumb {
   flex-shrink: 0;
   font-size: 12px;
   color: var(--accent);
+}
+
+/* Taking one step back out: a button over the row's right end, where the row
+   keeps room for it so the caption does not shift when it appears. */
+.history-row {
+  position: relative;
+}
+
+.history-row .history-step {
+  padding-right: 32px;
+}
+
+/* The row stays lit while the pointer is on its button. */
+.history-row:hover .history-step:not(.is-current) {
+  background: var(--card-hover);
+  color: var(--text);
+}
+
+.history-revert {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  transform: translateY(-50%);
+  transition: color 120ms, background 120ms, opacity 120ms;
+}
+
+.history-revert svg {
+  width: 14px;
+  height: 14px;
+}
+
+.history-revert:hover {
+  color: var(--text);
+  background: var(--sep-strong);
+}
+
+@media (hover: hover) {
+  .history-revert {
+    opacity: 0;
+  }
+
+  .history-row:hover .history-revert,
+  .history-revert:focus-visible {
+    opacity: 1;
+  }
 }
 
 /* ---------- Recipes ---------- */

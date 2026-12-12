@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { defaultCrop } from "../rendering/crop";
 import { defaultToneCurve } from "../rendering/curve";
+import { makeLiquifyStroke } from "../rendering/liquify";
 import { defaultAdjust, type MaskGroup } from "../rendering/masks";
 import { defaultRelight } from "../rendering/relight";
 import {
   DRO_AUTO, LOOK_SCALE, defaultDenoise, defaultGrading, defaultRecipe, defaultSnapshot, lookStopsToPanel,
-  normalizeSnapshot, type Snapshot,
+  normalizeSnapshot, revertStep, type NormalizedSnapshot, type Snapshot,
 } from "../snapshot";
 
 /** What the first builds stored: the Basic sliders of the time, HSL, grading, curve, crop and a DCP. */
@@ -109,5 +110,158 @@ describe("defaultSnapshot", () => {
     expect(defaultSnapshot("old.sr2").profile).toBe("sony");
     expect(defaultSnapshot("IMG_0001.CR3").profile).toBe("standard");
     expect(defaultSnapshot().profile).toBe("standard");
+  });
+});
+
+describe("revertStep", () => {
+  /** A history built by applying `steps` in turn to a fresh snapshot. */
+  function historyOf(...steps: ((s: NormalizedSnapshot) => void)[]): NormalizedSnapshot[] {
+    const out = [defaultSnapshot()];
+    for (const step of steps) {
+      const next = normalizeSnapshot(out[out.length - 1]);
+      step(next);
+      out.push(next);
+    }
+    return out;
+  }
+  const without = (h: NormalizedSnapshot[], i: number) => revertStep(h[h.length - 1], h[i - 1], h[i]);
+  const mask = (id: string): MaskGroup => ({ id, enabled: true, invert: false, components: [], adjust: defaultAdjust() });
+
+  it("takes a middle step out and keeps the ones after it", () => {
+    const h = historyOf(
+      s => { s.recipe.exposure = 1; },
+      s => { s.recipe.contrast = 20; },
+      s => { s.hslSat[2] = 30; },
+    );
+    const out = without(h, 2)!;
+    expect(out.recipe.contrast).toBe(0);
+    expect(out.recipe.exposure).toBe(1);
+    expect(out.hslSat[2]).toBe(30);
+  });
+
+  it("puts back only the keys the step changed", () => {
+    const h = historyOf(
+      s => { s.recipe.exposure = 1; s.grading.shS = 10; },
+      s => { s.recipe.shadows = 40; s.grading.hlS = 25; s.hslHue[1] = 5; },
+      s => { s.recipe.exposure = 2; s.hslHue[4] = -8; },
+    );
+    const out = without(h, 2)!;
+    expect(out.recipe).toEqual({ ...defaultRecipe(), exposure: 2 });
+    expect(out.grading).toEqual({ ...defaultGrading(), shS: 10 });
+    expect(out.hslHue).toEqual([0, 0, 0, 0, -8, 0, 0, 0]);
+  });
+
+  it("leaves alone what a later step changed again", () => {
+    const h = historyOf(
+      s => { s.recipe.exposure = 1; s.recipe.contrast = 20; },
+      s => { s.recipe.exposure = 2; },
+    );
+    const out = without(h, 1)!;
+    // Exposure is the later step's now; contrast is still this step's.
+    expect(out.recipe.exposure).toBe(2);
+    expect(out.recipe.contrast).toBe(0);
+  });
+
+  it("has nothing to take back once every change was changed again", () => {
+    const h = historyOf(
+      s => { s.recipe.exposure = 1; },
+      s => { s.recipe.exposure = 2; },
+    );
+    expect(without(h, 1)).toBeNull();
+    expect(revertStep(h[2], h[1], h[1])).toBeNull();
+  });
+
+  it("reverts one tone-curve channel and leaves the others", () => {
+    const h = historyOf(
+      s => { s.curve.red = [{ x: 0, y: 0 }, { x: 0.5, y: 0.6 }, { x: 1, y: 1 }]; },
+      s => { s.curve.parametric.shadows = -20; },
+      s => { s.curve.parametric.lights = 15; },
+    );
+    const out = without(h, 1)!;
+    expect(out.curve.red).toEqual(defaultToneCurve().red);
+    expect(out.curve.parametric).toEqual({ ...defaultToneCurve().parametric, shadows: -20, lights: 15 });
+    expect(without(h, 2)!.curve.parametric.shadows).toBe(0);
+  });
+
+  it("drops a mask the step added, by id, keeping masks added since", () => {
+    const h = historyOf(
+      s => { s.masks.push(mask("a")); },
+      s => { s.masks.push(mask("b")); },
+      s => { s.masks.push(mask("c")); },
+    );
+    expect(without(h, 2)!.masks.map(g => g.id)).toEqual(["a", "c"]);
+  });
+
+  it("keeps an added mask that has been adjusted since, and reverts the adjustment on its own", () => {
+    const h = historyOf(
+      s => { s.masks.push(mask("a")); },
+      s => { s.masks[0].adjust.exposure = 0.5; },
+      s => { s.masks[0].adjust.saturation = 20; },
+    );
+    expect(without(h, 1)).toBeNull();
+    const out = without(h, 2)!;
+    expect(out.masks[0].adjust).toEqual({ ...defaultAdjust(), saturation: 20 });
+  });
+
+  it("brings back a mask the step removed, where it was", () => {
+    const h = historyOf(
+      s => { s.masks.push(mask("a"), mask("b"), mask("c")); },
+      s => { s.masks.splice(1, 1); },
+      s => { s.recipe.exposure = 1; },
+    );
+    const out = without(h, 2)!;
+    expect(out.masks.map(g => g.id)).toEqual(["a", "b", "c"]);
+    expect(out.recipe.exposure).toBe(1);
+  });
+
+  it("removes the liquify strokes of one step from between the others", () => {
+    const [a, b, c] = [0.2, 0.4, 0.6].map(u => makeLiquifyStroke("push", [[u, 0.5], [u + 0.05, 0.5]], 0.05, 0.5));
+    const h = historyOf(
+      s => { s.liquify.push(a); },
+      s => { s.liquify.push(b); },
+      s => { s.liquify.push(c); },
+    );
+    expect(without(h, 2)!.liquify).toEqual([a, c]);
+    // The same strokes read back from a record that stored each snapshot's own copy.
+    const stored = h.map(s => normalizeSnapshot(JSON.parse(JSON.stringify(s)) as Snapshot));
+    expect(without(stored, 2)!.liquify).toEqual([a, c]);
+  });
+
+  it("switches a panel back on, or off, as the step found it", () => {
+    const h = historyOf(
+      s => { s.bypass.push("hsl"); },
+      s => { s.bypass.push("curve"); },
+      s => { s.bypass.splice(0, 1); },
+    );
+    expect(without(h, 2)!.bypass).toEqual([]);
+    expect(without(h, 3)!.bypass).toEqual(["hsl", "curve"]);
+  });
+
+  it("puts the crop back whole, and the aspect lock only along with it", () => {
+    const h = historyOf(
+      s => { s.crop.w = 0.5; s.crop.h = 0.5; s.aspect = "1:1"; },
+      s => { s.recipe.exposure = 1; },
+    );
+    const out = without(h, 1)!;
+    expect(out.crop).toEqual(defaultCrop());
+    expect(out.aspect).toBe(defaultSnapshot().aspect);
+
+    const moved = historyOf(
+      s => { s.crop.w = 0.5; s.crop.h = 0.5; s.aspect = "1:1"; },
+      s => { s.crop.cx = 0.4; },
+    );
+    // The box was moved since: it stays, and so does the lock it was drawn under.
+    expect(without(moved, 1)).toBeNull();
+  });
+
+  it("gives back a snapshot the edit state can take", () => {
+    const h = historyOf(
+      s => { s.masks.push(mask("a")); s.recipe.exposure = 1; },
+      s => { s.recipe.contrast = 20; },
+    );
+    const out = without(h, 1)!;
+    expect(normalizeSnapshot(out)).toEqual(out);
+    expect(h[2].masks).toHaveLength(1);
+    expect(h[2].recipe.exposure).toBe(1);
   });
 });

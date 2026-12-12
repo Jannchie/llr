@@ -43,7 +43,7 @@ import { useHistory } from "./composables/useHistory";
 import { useToneCurve } from "./composables/useToneCurve";
 import { useCropEditor } from "./composables/useCropEditor";
 import {
-  DRO_AUTO, LOOK_SCALE, defaultDenoise, defaultGrading, defaultRecipe, defaultSnapshot, normalizeSnapshot, sameSnapshot, sameSnapshotField,
+  DRO_AUTO, LOOK_SCALE, defaultDenoise, defaultGrading, defaultRecipe, defaultSnapshot, normalizeSnapshot, revertStep, sameSnapshot, sameSnapshotField,
   type BypassKey, type DenoiseState, type GroupTitle, type NormalizedSnapshot, type ProfileId, type Recipe, type RecipeKey, type Snapshot,
 } from "./snapshot";
 import { useMaskEditor } from "./composables/useMaskEditor";
@@ -1202,12 +1202,13 @@ function formatSliderValue(key: RecipeKey, v: number): string {
 // is baked into the decoded pixels (crop, engine, denoise) is not previewed.
 const HISTORY_PREVIEW_DELAY_MS = 350;
 let historyPreviewTimer = 0;
-function hoverHistoryStep(i: number): void {
+function previewSoon(what: () => Snapshot | null): void {
   clearTimeout(historyPreviewTimer);
-  historyPreviewTimer = window.setTimeout(() => {
-    historyPreview.value = i === historyIndex.value ? null : history.value[i] ?? null;
-  }, HISTORY_PREVIEW_DELAY_MS);
+  historyPreviewTimer = window.setTimeout(() => { historyPreview.value = what(); }, HISTORY_PREVIEW_DELAY_MS);
 }
+const hoverHistoryStep = (i: number): void => previewSoon(() => (i === historyIndex.value ? null : history.value[i] ?? null));
+// Resting on a step's revert button draws the edit without that step.
+const hoverHistoryRevert = (i: number): void => previewSoon(() => withoutStep(i));
 function endHistoryPreview(): void {
   clearTimeout(historyPreviewTimer);
   historyPreviewTimer = 0;
@@ -1218,12 +1219,40 @@ watch(historyPreview, () => {
   bakeCurveLUT();
   scheduleWebGLDraw();
 });
+
+// One step taken back out of the middle, the ones after it kept (revertStep).
+// History entries never change once made, so each is normalized once.
+const normalizedSteps = new WeakMap<Snapshot, NormalizedSnapshot>();
+function normalizedStep(s: Snapshot): NormalizedSnapshot {
+  let n = normalizedSteps.get(s);
+  if (!n) normalizedSteps.set(s, n = normalizeSnapshot(s));
+  return n;
+}
+/** `current` without step `i`; null when the step is not in it (the opening
+ *  entry, the redo branch) or nothing it did is left to take back. */
+function withoutStep(i: number, current: NormalizedSnapshot = normalizedStep(history.value[historyIndex.value])): NormalizedSnapshot | null {
+  if (i < 1 || i > historyIndex.value) return null;
+  return revertStep(current, normalizedStep(history.value[i - 1]), normalizedStep(history.value[i]));
+}
+// A step of its own on top, so the revert can itself be undone.
+async function revertHistoryStep(i: number): Promise<void> {
+  flushPendingHistory();
+  const next = withoutStep(i, captureSnapshot());
+  if (!next) return;
+  endHistoryPreview();
+  setEditState(next);
+  await nextTick();
+  flushPendingHistory(t("history.reverted"));
+}
 // Newest first, the way a photographer reads it back.
 const historySteps = computed(() => history.value.map((snap, i) => ({
   index: i,
   label: i === 0 ? t("history.start") : describeStep(history.value[i - 1], snap),
   author: historyLabelOf(i),
 })).reverse());
+// Which steps have something left to take back. Apart from the captions: this
+// follows the current entry, and an undo should not re-read every caption.
+const revertableSteps = computed(() => new Set(history.value.flatMap((_, i) => (withoutStep(i) ? [i] : []))));
 
 // ── Per-image edits + persistence ──
 //
@@ -4578,12 +4607,16 @@ const vWheelAdjust = {
           <span class="panel-hint">{{ t('history.count', { n: history.length }) }}</span>
         </header>
         <ol class="history-list" @pointerleave="endHistoryPreview">
-          <li v-for="step in historySteps" :key="step.index">
+          <li v-for="step in historySteps" :key="step.index" class="history-row">
             <button type="button" class="history-step"
               :class="{ 'is-current': step.index === historyIndex, 'is-undone': step.index > historyIndex, 'is-previewing': historyPreview === history[step.index] }"
               @pointerenter="hoverHistoryStep(step.index)" @click="jumpHistory(step.index)">
               <span class="history-label">{{ step.label }}</span>
               <span class="history-author" v-if="step.author">{{ step.author }}</span>
+            </button>
+            <button v-if="revertableSteps.has(step.index)" type="button" class="history-revert" :title="t('history.revert')" :aria-label="t('history.revert')"
+              @pointerenter="hoverHistoryRevert(step.index)" @click="revertHistoryStep(step.index)">
+              <JIcon :icon="IconUndo" />
             </button>
           </li>
         </ol>
