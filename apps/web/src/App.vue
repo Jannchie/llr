@@ -28,7 +28,7 @@ import {
   packMasks, presetGroup, defaultComponent, defaultAdjust, cloneMasks, MASK_PRESETS, MASK_GROUPS, MASK_COMPS, AI_KINDS,
   type MaskGroup, type MaskType, type MaskAdjust, type MaskPresetName, type MaskComponent,
 } from "./rendering/masks";
-import { exposureSummary, formatBytes, clamp, IMPORT_ACCEPT, IMPORT_FORMAT_HINT } from "./ui";
+import { exposureSummary, formatBytes, clamp, IMPORT_ACCEPT, IMPORT_FORMAT_HINT, type Photo } from "./ui";
 import { buildSections, GROUP_KEYS, SORT_KEYS, type GroupKey, type SortKey } from "./librarySort";
 import { pathOf, type FolderNode } from "./catalogTree";
 import { t, locale, setLocale, LOCALES, type MessageKey } from "./i18n";
@@ -3407,11 +3407,11 @@ function assistantEditOf(cur: NormalizedSnapshot, args: any, f: AssistantFrame):
 
 // set_edit on the open photo: the new snapshot goes into the live state, and
 // the call returns once whatever re-decode it set off has landed.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function applyAssistantEdit(args: any): Promise<void> {
+type AssistantEdit = (current: NormalizedSnapshot, frame: AssistantFrame) => NormalizedSnapshot;
+async function applyAssistantEdit(next: AssistantEdit, selectLastMask: boolean): Promise<void> {
   requireImage();
-  setEditState(assistantEditOf(captureSnapshot(), args, liveFrame()));
-  if (Array.isArray(args.masks)) selectedMask.value = masks[masks.length - 1]?.id ?? null;
+  setEditState(next(captureSnapshot(), liveFrame()));
+  if (selectLastMask) selectedMask.value = masks[masks.length - 1]?.id ?? null;
   applyCurveLUT();
   // The watchers have now issued whatever reload the edit needs; the
   // model's next compare must see it landed. The denoise debounce is for a
@@ -3436,15 +3436,17 @@ const assistantTools: Record<string, AssistantTool> = {
   },
   compare: {
     role: "inspect",
-    description: "Before/after side by side (two ~512px halves, labelled). Call it after set_edit to judge the change: too much, too little, anything clipped? `against` picks the before: the edit when this turn started (default) or the edit just before your last set_edit. `region` compares only that part, enlarged.",
-    parameters: { type: "object", properties: { against: { type: "string", enum: ["turn_start", "previous_edit"] }, region: REGION_SCHEMA } },
+    description: "Before/after side by side (two ~512px halves, labelled). Call it after set_edit to judge the change: too much, too little, anything clipped? `against` picks the before: the edit when this turn started (default), the edit just before your last set_edit or apply_recipe, or `original` — the photo with no edit at all, as it came from the camera — to judge the whole of what has been done to it. `region` compares only that part, enlarged.",
+    parameters: { type: "object", properties: { against: { type: "string", enum: ["turn_start", "previous_edit", "original"] }, region: REGION_SCHEMA } },
     run: async (args, scope) => {
       const t = targetOf(scope);
       const now = await editOf(t);
       const b = baselineOf(t.id, now);
-      const before = args?.against === "previous_edit" ? b.edit : b.turn;
+      const before = args?.against === "original" ? defaultSnapshot(t.live ? activeSource.value?.name : t.frame.name)
+        : args?.against === "previous_edit" ? b.edit : b.turn;
+      const label = args?.against === "original" ? "original" : "before";
       const region = parseRegion(args?.region);
-      return imageContent(sideBySide(targetFrame(t, before, 512, { region }), targetFrame(t, null, 512, { region }), ["before", "after"]));
+      return imageContent(sideBySide(targetFrame(t, before, 512, { region }), targetFrame(t, null, 512, { region }), [label, "after"]));
     },
   },
   // No role: seeing the matte is not seeing the result, so the API's
@@ -3507,36 +3509,122 @@ const assistantTools: Record<string, AssistantTool> = {
     role: "mutate",
     description: "Apply adjustments. Every field is optional and absolute; omitted fields are left as they are. Returns only what changed, as {field: {from, to}}.",
     parameters: SET_EDIT_SCHEMA,
+    run: (args, scope) => mutateAssistantTarget(targetOf(scope), (s, f) => assistantEditOf(s, args, f), Array.isArray(args?.masks), "set_edit"),
+  },
+  // ── Other photos: references the user points to ──
+  list_photos: {
+    description: "The photos the user can point to as a reference: the open folder's, in the order the filmstrip shows them (id, file name, capture time, camera, lens, ISO, shutter in seconds, aperture, focal length; `current` marks the photo you are editing), and the user's saved recipes by name. An image the user wants you to match can be imported into the library like any photo.",
+    parameters: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 500 } } },
     run: async (args, scope) => {
-      const target = targetOf(scope);
-      let before: NormalizedSnapshot, after: NormalizedSnapshot;
-      if (target.live) {
-        // One history step per call, tagged as the assistant's: flush whatever the
-        // user was mid-way through first, then commit this edit on its own once
-        // the watchers have seen it.
-        flushPendingHistory();
-        before = captureSnapshot();
-        baselineOf(target.id, before).edit = before;
-        await applyAssistantEdit(args);
-        await nextTick();
-        flushPendingHistory(t("history.assistant"));
-        after = captureSnapshot();
-      } else {
-        // A photo the user has left: one step on its stored history, and its
-        // thumbnail re-rendered once it is written.
-        before = await editOf(target);
-        baselineOf(target.id, before).edit = before;
-        const written = await updateEdits([target.id], p => defaultSnapshot(p.name), cur => assistantEditOf(normalizeSnapshot(cur), args, target.frame));
-        // Opened while the stored edit was being read: it is live state now.
-        if (!written.length) throw new Error("The photo was opened while this edit was applied; call set_edit again");
-        queuePreviewRefresh(written);
-        after = await editOf(target);
-      }
-      const changed = diffEdit(before, after);
-      return textContent(Object.keys(changed).length ? { changed } : { changed: {}, note: "nothing changed" });
+      const order = library.value.sections.flatMap(s => s.photos);
+      const limit = Math.trunc(numOr(args?.limit, 200, 1, 500));
+      return textContent({
+        photos: order.slice(0, limit).map(p => ({
+          id: p.id, name: p.name, captured: p.capturedAt, camera: p.model, lens: p.lens,
+          iso: p.iso, shutter: p.exposure, aperture: p.fnumber, focal: p.focal, ...(p.id === scope ? { current: true } : {}),
+        })),
+        ...(order.length > limit ? { more: order.length - limit } : {}),
+        savedRecipes: savedRecipes.value.map(r => ({ name: r.name, sections: r.data.sections })),
+      });
+    },
+  },
+  // No role: looking at a reference is not looking at your own result.
+  view_photo: {
+    description: "Another photo (`id` from list_photos) rendered with its own edit, ~768px — to see the look the user points to before you read or borrow its settings.",
+    parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    run: async (args) => {
+      const p = referencePhoto(args?.id);
+      return imageContent(renderSnapshot(p.id, await referenceSnapshot(p), 768));
+    },
+  },
+  get_recipe: {
+    description: "The settings of another photo's edit (`photo`: an id) or of a saved recipe (`recipe`: a name), as the fields that differ from a fresh edit, in get_edit's names. Read it to learn how a look was built, or to borrow part of it with set_edit; apply_recipe takes whole sections at once.",
+    parameters: { type: "object", properties: { photo: { type: "string" }, recipe: { type: "string" } } },
+    run: async (args) => {
+      const { name, recipe } = await referenceRecipe(args, RECIPE_SECTIONS);
+      const base = defaultSnapshot();
+      const changed = diffEdit(base, normalizeSnapshot(applyRecipe(base, recipe)));
+      return textContent({
+        from: name, sections: recipe.sections,
+        settings: Object.fromEntries(Object.entries(changed).map(([k, v]) => [k, v.to])),
+      });
+    },
+  },
+  apply_recipe: {
+    role: "mutate",
+    description: "Lay another photo's edit (`photo`: an id) or a saved recipe (`recipe`: a name) over this photo, the way Paste Settings does: each chosen section replaces this photo's, the rest stay as they are. `sections` defaults to everything but crop and relight; masks that select by position (gradients, radial, brush) never travel. A look made on another frame rarely fits as it is — compare afterwards and adjust exposure and white balance with set_edit. Returns what changed.",
+    parameters: {
+      type: "object",
+      properties: {
+        photo: { type: "string" },
+        recipe: { type: "string" },
+        sections: { type: "array", items: { type: "string", enum: [...RECIPE_SECTIONS] } },
+      },
+    },
+    run: async (args, scope) => {
+      const wanted = Array.isArray(args?.sections)
+        ? RECIPE_SECTIONS.filter(s => (args.sections as unknown[]).includes(s))
+        : DEFAULT_SECTIONS;
+      const { recipe } = await referenceRecipe(args, wanted);
+      return mutateAssistantTarget(targetOf(scope), s => normalizeSnapshot(applyRecipe(s, recipe)), recipe.sections.includes("masks"), "apply_recipe");
     },
   },
 };
+
+// A reference the assistant reads: any photo in the catalog, by id.
+function referencePhoto(id: unknown): Photo {
+  const p = typeof id === "string" ? photoById(id) : undefined;
+  if (!p) throw new Error("Unknown photo id: call list_photos for the ids");
+  return p;
+}
+async function referenceSnapshot(p: Photo): Promise<NormalizedSnapshot> {
+  return (await snapshotFor(p.id)) ?? defaultSnapshot(p.name);
+}
+// The recipe `args` names — a photo's edit or a saved recipe — cut to `sections`.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function referenceRecipe(args: any, sections: readonly RecipeSection[]): Promise<{ name: string; recipe: RecipeData }> {
+  if (typeof args?.photo === "string") {
+    const p = referencePhoto(args.photo);
+    return { name: p.name, recipe: extractRecipe(await referenceSnapshot(p), sections) };
+  }
+  if (typeof args?.recipe === "string") {
+    const saved = savedRecipes.value.find(r => r.name === args.recipe);
+    if (!saved) throw new Error("Unknown recipe name: call list_photos for the saved recipes");
+    // Laid over a fresh edit and cut again, so the sections asked for narrow
+    // what the recipe carries.
+    const on = new Set(sections);
+    return { name: saved.name, recipe: extractRecipe(applyRecipe(defaultSnapshot(), saved.data), saved.data.sections.filter(s => on.has(s))) };
+  }
+  throw new Error("Name a `photo` id or a saved `recipe`");
+}
+
+// One assistant change to the photo `target` is: on the open photo a history
+// step tagged as the assistant's (flushing whatever the user was mid-way
+// through first, committing once the watchers have seen it); on a photo the
+// user has left, one step on its stored history, its thumbnail re-rendered.
+// Returns what changed, which is all the model needs to read back.
+async function mutateAssistantTarget(target: AssistantTarget, next: AssistantEdit, selectLastMask: boolean, tool: string): Promise<ToolContent[]> {
+  let before: NormalizedSnapshot, after: NormalizedSnapshot;
+  if (target.live) {
+    flushPendingHistory();
+    before = captureSnapshot();
+    baselineOf(target.id, before).edit = before;
+    await applyAssistantEdit(next, selectLastMask);
+    await nextTick();
+    flushPendingHistory(t("history.assistant"));
+    after = captureSnapshot();
+  } else {
+    before = await editOf(target);
+    baselineOf(target.id, before).edit = before;
+    const written = await updateEdits([target.id], p => defaultSnapshot(p.name), cur => next(normalizeSnapshot(cur), target.frame));
+    // Opened while the stored edit was being read: it is live state now.
+    if (!written.length) throw new Error(`The photo was opened while this edit was applied; call ${tool} again`);
+    queuePreviewRefresh(written);
+    after = await editOf(target);
+  }
+  const changed = diffEdit(before, after);
+  return textContent(Object.keys(changed).length ? { changed } : { changed: {}, note: "nothing changed" });
+}
 
 function assistantSystemPrompt(): string {
   return [
@@ -3557,6 +3645,8 @@ function assistantSystemPrompt(): string {
     "Depth effects use the photo's estimated geometry: blurAmount is lens blur (the focus point defaults to the frame centre — set lensBlurFocus on the subject, and blurRange for how deep the sharp zone is); fogAmount adds haze with distance, negative clears distant haze. Detail: sharpAmount 40–70 is normal output sharpening (sharpMasking 50+ keeps skin and sky smooth); defringe only when purple or green edges are actually visible.",
     "",
     "Crops: think about composition (subject placement, horizon, edge distractions) and straighten with angle. Keep the original aspect ratio ('orig') unless the user asks otherwise.",
+    "",
+    "Other photos: when the user points to another photo or a saved recipe (\"like the previous one\", \"match DSC0123\", \"use my 'night' recipe\"), find it with list_photos, look at it with view_photo, and read its settings with get_recipe. apply_recipe takes whole sections in one step; set_edit borrows single values. Either way the reference was made on another frame — judge the result on this one with compare and adjust, rather than copying numbers blindly. compare against `original` shows the whole of what has been done to the photo.",
     "",
     "look (Sony shots only): the camera's own rendering. Pick a style for a wholesale change of character (VV vivid, PT portrait skin, FL film) and prefer its tweaks over Basic when the user asks for the camera's look. DRO already lifts shadows on many frames; check it before adding shadows or exposure.",
     "",
@@ -3672,7 +3762,7 @@ watch(chatEntries, () => {
 watch(modelSettingsOpen, open => { if (open) refreshChatCatalog(); });
 // The icon says what kind of thing the call is before the name is read; the
 // state's icon replaces it when the state is the thing worth noticing.
-const TOOL_ICONS: Record<string, ChatIconName> = { view_image: "eye", get_edit: "list", set_edit: "adjust", compare: "columns", measure: "chart", sample: "chart" };
+const TOOL_ICONS: Record<string, ChatIconName> = { view_image: "eye", get_edit: "list", set_edit: "adjust", compare: "columns", measure: "chart", sample: "chart", list_photos: "list", view_photo: "eye", get_recipe: "list", apply_recipe: "adjust" };
 function toolIcon(e: { name: string; done: boolean; error?: string }): ChatIconName {
   return !e.done ? "loader" : e.error ? "alert" : TOOL_ICONS[e.name] ?? "tool";
 }
@@ -3696,7 +3786,7 @@ function toolDetail(entry: { name: string; result?: ToolContent[] }): { image?: 
     v == null ? "—"
     : typeof v === "number" ? (v > 0 && Math.abs(v) <= 100 && !key.startsWith("crop.") ? "+" : "") + String(Math.round(v * 1000) / 1000)
     : typeof v === "string" && v.length > 60 ? `${v.slice(0, 57)}…` : String(v);
-  if (entry.name === "set_edit") {
+  if (entry.name === "set_edit" || entry.name === "apply_recipe") {
     const changed = Object.entries((parsed.changed ?? {}) as Record<string, { from: unknown; to: unknown }>);
     return { lines: changed.length ? changed.map(([k, d]) => `${k} ${fmt(d.from, k)} → ${fmt(d.to, k)}`) : [String(parsed.note ?? "")] };
   }
