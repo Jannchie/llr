@@ -76,8 +76,13 @@ export class EditService {
     return loadEditCore();
   }
 
-  /** The photo's current edit; its defaults when it has none. */
+  /**
+   * The photo's current edit; its defaults when it has none. A change to the
+   * photo already under way lands first: a render a client sent alongside its
+   * set_edit sees the edit it just asked for, not the one before.
+   */
   async snapshot(photo: PhotoRow): Promise<Snapshot> {
+    await this.locks.get(photo.id)?.catch(() => {});
     return (await this.load(photo)).current;
   }
 
