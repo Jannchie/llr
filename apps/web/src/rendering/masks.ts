@@ -99,7 +99,7 @@ export function defaultAdjust(): MaskAdjust {
 
 export const ADJUST_KEYS = Object.keys(defaultAdjust()) as (keyof MaskAdjust)[];
 
-function adjustIsZero(a: MaskAdjust): boolean {
+export function adjustIsZero(a: MaskAdjust): boolean {
   // tintHue alone selects a colour but applies nothing: strength is the gate.
   return ADJUST_KEYS.every(k => k === "tintHue" || !a[k]);
 }

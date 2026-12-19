@@ -1,6 +1,6 @@
 import { ref, type Ref } from "vue";
 import { PipelineRenderer, parseDcpTables, type EditParams, type ProfileCurve } from "../rendering/pipeline-renderer";
-import { API, fetchLinear, type DenoisePayload, type LinearMeta, type LinearRequest } from "../api";
+import { API, errorText, fetchLinear, type DenoisePayload, type LinearMeta, type LinearRequest } from "../api";
 import { t } from "../i18n";
 import { regionPixels, type Region } from "../assistantRegion";
 import { fitLongEdge } from "../rendering/crop";
@@ -253,7 +253,7 @@ export async function finishedJpeg(plan: ExportPlan, file: ExportFile): Promise<
     wideGamut,
   }));
   const res = await fetch(`${API}/export`, { method: "POST", body: fd });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(await errorText(res));
   return res.blob();
 }
 

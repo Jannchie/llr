@@ -2,7 +2,7 @@
 // photos, and per-photo edits. Thin and typed; the state that these feed
 // lives in composables/useCatalog.ts.
 
-import { API } from "./api";
+import { API, errorText } from "./api";
 import type { FolderRow } from "./catalogTree";
 import { packEdit, unpackEdit, type PersistedEdit, type StoredEdit } from "./edits";
 import { parseSavedRecipes, type SavedRecipe } from "./rendering/recipes";
@@ -18,15 +18,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${API}${path}`, init);
   if (!res.ok) throw new ApiError(res.status, await errorText(res));
   return res.json() as Promise<T>;
-}
-
-async function errorText(res: Response): Promise<string> {
-  const text = await res.text();
-  try {
-    return (JSON.parse(text) as { error?: string }).error ?? text;
-  } catch {
-    return text || res.statusText;
-  }
 }
 
 function json(method: string, body: unknown, extra: RequestInit = {}): RequestInit {

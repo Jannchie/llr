@@ -2771,8 +2771,7 @@ function liveFrame(): AssistantFrame {
 // is dropped so the next frame rebakes the live LUT and puts the view back.
 // With `region`, only that window of the frame, at up to the decode's own
 // pixels: the assistant's closer look, which leaves the crop alone.
-/** `notes`: what an off-screen render could not do (renderSnapshot), for a caller to pass on. */
-type FrameView = { matte?: string; region?: Region | null; notes?: string[] };
+type FrameView = { matte?: string; region?: Region | null };
 function renderFrame(s: NormalizedSnapshot | null, maxEdge: number, { matte, region }: FrameView = {}): PipelineRenderer {
   requireImage();
   if (!webglRenderer) throw new Error("WebGL renderer unavailable");
@@ -3232,15 +3231,13 @@ const mcpMatte = (v: unknown): string | undefined => typeof v === "string" && v 
 
 // What a render could not do goes with its result, so the caller is not left
 // to guess why a mask came out empty.
-const withNotes = async (content: Promise<ToolContent[]>, notes: string[]): Promise<ToolContent[]> => {
-  const out = await content;
-  return notes.length ? [...out, { type: "text", text: [...new Set(notes)].join("\n") }] : out;
-};
+const withNotes = (content: ToolContent[], notes: string[]): ToolContent[] =>
+  notes.length ? [...content, { type: "text", text: [...new Set(notes)].join("\n") }] : content;
 
 const rendererHandlers: Record<string, BridgeHandler> = {
   render_view: async a => {
     const notes: string[] = [];
-    return withNotes(imageContent(renderSnapshot(mcpPhoto(a.photo), mcpSnapshot(a.snapshot), numOr(a.maxEdge, 768, 64, 4096),
+    return withNotes(await imageContent(renderSnapshot(mcpPhoto(a.photo), mcpSnapshot(a.snapshot), numOr(a.maxEdge, 768, 64, 4096),
       { region: parseRegion(a.region), matte: mcpMatte(a.matte), notes })), notes);
   },
   render_pair: async a => {
@@ -3253,19 +3250,19 @@ const rendererHandlers: Record<string, BridgeHandler> = {
       return renderSnapshot(id, mcpSnapshot(v.snapshot), edge, { region, matte: mcpMatte(v.matte), notes });
     };
     const labels = Array.isArray(a.labels) && a.labels.length === 2 ? [String(a.labels[0]), String(a.labels[1])] as const : ["before", "after"] as const;
-    return withNotes(imageContent(sideBySide(side(a.left), side(a.right), labels)), notes);
+    return withNotes(await imageContent(sideBySide(side(a.left), side(a.right), labels)), notes);
   },
   render_measure: async a => {
     const region = parseRegion(a.region);
     const notes: string[] = [];
     const m = measureRgba(await blobPixels(await renderSnapshot(mcpPhoto(a.photo), mcpSnapshot(a.snapshot), 256, { region, notes })));
-    return withNotes(Promise.resolve(textContent(region ? { region, ...(m as object) } : m)), notes);
+    return withNotes(textContent(region ? { region, ...(m as object) } : m), notes);
   },
   render_sample: async a => {
     const points = parsePoints(a.points);
     const notes: string[] = [];
     const { w, h, data } = await blobPixels(await renderSnapshot(mcpPhoto(a.photo), mcpSnapshot(a.snapshot), SAMPLE_EDGE, { notes }));
-    return withNotes(Promise.resolve(textContent({ points: samplePoints(data, w, h, points, numOr(a.radius, 0.01, 0, 0.1)) })), notes);
+    return withNotes(textContent({ points: samplePoints(data, w, h, points, numOr(a.radius, 0.01, 0, 0.1)) }), notes);
   },
   render_export: async a => {
     const id = mcpPhoto(a.photo);
@@ -3277,8 +3274,8 @@ const rendererHandlers: Record<string, BridgeHandler> = {
       stripPrivate: f.stripPrivate === true,
     };
     const notes: string[] = [];
-    const blob = await finishedJpeg(await offscreenPlan(id, mcpSnapshot(a.snapshot), undefined, notes), file);
-    return { content: await withNotes(Promise.resolve(textContent({ bytes: blob.size })), notes), blob };
+    const blob = await finishedJpeg(await offscreenPlan(id, mcpSnapshot(a.snapshot), { notes }), file);
+    return { content: withNotes(textContent({ bytes: blob.size }), notes), blob };
   },
 };
 
@@ -3579,10 +3576,11 @@ const OFFSCREEN_EDGE = 2048;
  * Render a photo's snapshot off-screen at `maxEdge` (another photo than the
  * open one); with a `region`, only that window of it, like renderFrame.
  */
-async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number, { matte, region, notes }: FrameView = {}): Promise<Blob> {
+/** `notes` collects what the render could not do (offscreenPlan), for a caller to pass on. */
+async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number, { matte, region, notes }: FrameView & { notes?: string[] } = {}): Promise<Blob> {
   // The MCP renderer looks at the same photo again and again (view, compare's
   // two sides, measure, the preview after an edit): its decodes are kept.
-  const plan = { ...await offscreenPlan(id, settings, matte, notes), decode: { halfSize: true, maxSize: OFFSCREEN_EDGE, cache: RENDERER } };
+  const plan = { ...await offscreenPlan(id, settings, { matte, notes }), decode: { halfSize: true, maxSize: OFFSCREEN_EDGE, cache: RENDERER } };
   return (await renderPlan(plan, { maxEdge, quality: 0.85, window: region })).blob;
 }
 
@@ -3592,7 +3590,12 @@ async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge:
  * ones the preview would have had — and its params are built once the decode
  * says how large the frame is.
  */
-async function offscreenPlan(id: string, settings: NormalizedSnapshot, matte?: string, notes?: string[]): Promise<ExportPlan> {
+async function offscreenPlan(id: string, settings: NormalizedSnapshot, { matte, notes }: { matte?: string; notes?: string[] } = {}): Promise<ExportPlan> {
+  // A failed model leaves its part of the render out; say which, and why.
+  const without = (what: string) => (err: unknown) => {
+    notes?.push(`${what} (${err instanceof Error ? err.message : String(err)}).`);
+    return null;
+  };
   const off = new Set(settings.bypass);
   const body: LinearRequest = {
     sourceId: id, halfSize: true, maxSize: OFFSCREEN_EDGE, purpose: "export",
@@ -3602,15 +3605,9 @@ async function offscreenPlan(id: string, settings: NormalizedSnapshot, matte?: s
   const masksOn = off.has("masks") ? [] : settings.masks;
   const [geo, ai] = await Promise.all([
     snapshotNeedsGeometry({ ...settings, recipe: effectiveRecipe(settings.recipe, off), masks: masksOn })
-      ? fetchRelightGeometry(body).catch((err: unknown) => {
-        notes?.push(`Depth estimation failed (${err instanceof Error ? err.message : String(err)}): depth mask components select nothing and Relight does nothing in this render.`);
-        return null;
-      }) : null,
+      ? fetchRelightGeometry(body).catch(without("Depth is unavailable, so depth mask components select nothing and Relight does nothing in this render")) : null,
     masksOn.some(g => g.enabled && g.components.some(c => c.type === "ai"))
-      ? fetchAiMasks(body).catch((err: unknown) => {
-        notes?.push(`AI masks are unavailable (${err instanceof Error ? err.message : String(err)}): mask components of type "ai" select nothing in this render. Select by luminance, color or position instead.`);
-        return null;
-      }) : null,
+      ? fetchAiMasks(body).catch(without("AI masks are unavailable, so mask components of type \"ai\" select nothing in this render; select by luminance, color or position instead")) : null,
   ]);
   return buildPlan(id, settings, {
     params: (meta) => buildPipelineParams(settings, {

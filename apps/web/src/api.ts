@@ -244,7 +244,7 @@ export type WorkerModel = "erase" | "relight" | "ai";
 // "downloading".
 export async function fetchModelStatus(model: WorkerModel, download = false): Promise<ModelStatus> {
   const res = await fetch(`${API}/${model}-${download ? "download" : "status"}`, { method: download ? "POST" : "GET" });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(await errorText(res));
   return (await res.json()) as ModelStatus;
 }
 
@@ -264,6 +264,16 @@ function bulkBase(): string {
   return host === "localhost" || host === "127.0.0.1" || host === "[::1]" ? API_DIRECT : API;
 }
 
+/** A failed response's message: the API answers errors as {"error": "..."}. */
+export async function errorText(res: Response): Promise<string> {
+  const text = await res.text();
+  try {
+    return (JSON.parse(text) as { error?: string }).error ?? text;
+  } catch {
+    return text || res.statusText;
+  }
+}
+
 async function postFramed<M>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<{ meta: M; buf: ArrayBuffer; offset: number } | null> {
   const init: RequestInit = {
     method: "POST", headers: { "content-type": "application/json" },
@@ -281,13 +291,7 @@ async function postFramed<M>(path: string, body: Record<string, unknown>, signal
     res = await fetch(`${API}/${path}`, init);
   }
   if (res.status === 404) return null;
-  if (!res.ok) {
-    // The API answers errors as {"error": "..."}; the message is what matters.
-    const text = await res.text();
-    let message = text;
-    try { message = (JSON.parse(text) as { error?: string }).error ?? text; } catch { /* not JSON */ }
-    throw new Error(message);
-  }
+  if (!res.ok) throw new Error(await errorText(res));
   const buf = await res.arrayBuffer();
   const headerLen = new DataView(buf).getUint32(0);
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, headerLen))) as M;
@@ -342,6 +346,6 @@ export async function fetchLookProfile(
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ sourceId, look, style, dro, droLevel }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(await errorText(res));
   return ((await res.json()) as { colorProfile: ColorProfileMeta | null }).colorProfile;
 }

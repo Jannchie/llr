@@ -14,11 +14,11 @@ import { normalizeToneCurve } from "./rendering/curve";
 import { lensWarp, strokeToView, viewToStroke } from "./rendering/erase";
 import { mixLensTable, parseLensCorr, type LensCorr } from "./rendering/lens";
 import {
-  AI_KINDS, MASK_COMPS, MASK_GROUPS, MASK_PRESETS, defaultAdjust, defaultComponent, presetGroup,
+  AI_KINDS, MASK_COMPS, MASK_GROUPS, MASK_PRESETS, adjustIsZero, defaultAdjust, defaultComponent, presetGroup,
   type MaskAdjust, type MaskComponent, type MaskGroup, type MaskPresetName, type MaskType,
 } from "./rendering/masks";
 import {
-  DRO_AUTO, defaultDenoise, defaultRecipe, defaultSnapshot, normalizeSnapshot,
+  DRO_AUTO, defaultDenoise, defaultRecipe, defaultSnapshot, eq, normalizeSnapshot,
   type BypassKey, type DenoiseState, type GroupTitle, type NormalizedSnapshot, type Recipe, type RecipeKey, type Snapshot,
 } from "./snapshot";
 import { clamp } from "./ui";
@@ -206,11 +206,8 @@ export const effectiveLookOf = (s: NormalizedSnapshot, f: AssistantFrame): LookT
   (s.bypass.includes("look") ? null : s.look) ?? f.look?.asShot ?? ZERO_LOOK;
 
 export function describeSnapshot(s: NormalizedSnapshot, f: AssistantFrame): unknown {
-  // The frame as the edit orients it, at full size: the decode it was read
-  // from may be a thumbnail's (a probe, the preview).
-  const [ow, oh] = imageDims(f.srcW, f.srcH, s.crop.orientation);
-  const [long, short] = [Math.max(f.fullW, f.fullH), Math.min(f.fullW, f.fullH)];
-  const [iw, ih] = !long ? [ow, oh] : ow >= oh ? [long, short] : [short, long];
+  // At full size: the decode the frame was read from may be a thumbnail's.
+  const [iw, ih] = imageDims(f.fullW, f.fullH, s.crop.orientation);
   const dro = s.dro ?? f.dro?.asShot ?? 0;
   return {
     image: { width: f.fullW, height: f.fullH, orientedWidth: iw, orientedHeight: ih, name: f.name },
@@ -269,8 +266,10 @@ function maskLine(g: MaskGroup): string {
       : Object.entries(rest).map(([k, v]) => `${k} ${n(v)}`).join(" ");
     return `${i ? `${op} ` : ""}${invert ? "inverted " : ""}${type}(${params})`;
   }).join(" ");
-  const adjust = Object.entries(g.adjust).filter(([, v]) => v !== 0).map(([k, v]) => `${k} ${n(v)}`).join(", ");
-  return `${g.name ? `"${g.name}" ` : ""}${g.enabled ? "" : "(off) "}${g.invert ? "inverted " : ""}${comps} → ${adjust || "no adjustment"}`;
+  // tintHue without tintSat applies nothing (adjustIsZero), so it is not listed.
+  const adjust = adjustIsZero(g.adjust) ? "no adjustment" : Object.entries(g.adjust)
+    .filter(([k, v]) => v !== 0 && !(k === "tintHue" && !g.adjust.tintSat)).map(([k, v]) => `${k} ${n(v)}`).join(", ");
+  return `${g.name ? `"${g.name}" ` : ""}${g.enabled ? "" : "(off) "}${g.invert ? "inverted " : ""}${comps} → ${adjust}`;
 }
 
 /**
@@ -281,17 +280,15 @@ function maskLine(g: MaskGroup): string {
  * depend on the body. For a reader that has the schema and wants the state.
  */
 export function describeChanges(s: NormalizedSnapshot, f: AssistantFrame): unknown {
-  type Desc = Record<string, unknown> & { sliders: Record<string, { value: number }>; hsl: Record<string, Record<string, number>>; grading: Record<string, unknown> };
+  type Desc = Record<string, unknown> & { sliders: Record<string, { value: number }>; hsl: Record<string, unknown> };
   const now = describeSnapshot(s, f) as Desc;
   const base = describeSnapshot(normalizeSnapshot(defaultSnapshot(f.name)), f) as Desc;
-  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   const out: Record<string, unknown> = { image: now.image };
   out.sliders = Object.fromEntries(Object.entries(now.sliders)
-    .filter(([k, v]) => !same(v.value, base.sliders[k]?.value)).map(([k, v]) => [k, v.value]));
-  const hsl = Object.fromEntries(Object.entries(now.hsl).filter(([, v]) => Object.values(v).some(x => x !== 0)));
+    .filter(([k, v]) => v.value !== base.sliders[k]?.value).map(([k, v]) => [k, v.value]));
+  const hsl = Object.fromEntries(Object.entries(now.hsl).filter(([k, v]) => !eq(v, base.hsl[k])));
   if (Object.keys(hsl).length) out.hsl = hsl;
-  for (const key of ["grading", "curve", "crop", "lensBlurFocus"] as const) if (!same(now[key], base[key])) out[key] = now[key];
-  if ((now.masks as unknown[]).length) out.masks = now.masks;
+  for (const key of ["grading", "curve", "crop", "lensBlurFocus", "masks"] as const) if (!eq(now[key], base[key])) out[key] = now[key];
   out.look = now.look;
   out.denoise = now.denoise;
   return out;
