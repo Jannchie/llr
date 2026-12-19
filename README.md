@@ -60,6 +60,10 @@ and iterates until the intent reads without over-correction. Every change is a
 history step: undo it, or take over by hand mid-way. The prompt above cost
 $0.40 on `gpt-5.6-sol`. Bring your own key; any provider `pi-ai` knows works.
 
+The same tools, and the library besides, are an MCP server for any outside
+agent (Claude Code, Claude Desktop, an IDE): see [Use it from an MCP
+client](#use-it-from-an-mcp-client).
+
 ## Run it
 
 Node 22+, pnpm 10, [uv](https://docs.astral.sh/uv/) for the Python worker,
@@ -102,6 +106,42 @@ Drop a RAW on the page. Then, optionally:
   arrow keys, `F2` to rename in place, `Delete` to remove, and a right-click
   menu on a photo (or on the empty space) to open, rename, move to a folder,
   select, or import into the folder you are in.
+
+## Use it from an MCP client
+
+The API serves MCP at `http://127.0.0.1:41190/mcp` (Streamable HTTP, stateless)
+while `pnpm dev` runs. For Claude Code:
+
+```bash
+claude mcp add --transport http llr http://127.0.0.1:41190/mcp
+```
+
+A client that only starts a local process gets the same server over stdio
+from `apps/api/src/mcp-stdio.ts`, which relays to the running API — in Claude
+Desktop's `claude_desktop_config.json`:
+
+```json
+{ "mcpServers": { "llr": { "command": "npx", "args": ["tsx", "/path/to/llr/apps/api/src/mcp-stdio.ts"] } } }
+```
+
+Everything runs on the server; no LLR tab needs to be open. The tools cover
+the library (folders, photos, `import_photos` from paths on this machine,
+stored previews, rename, move, delete), the edit of any photo (`get_edit`,
+`set_edit`, `apply_recipe`, `undo` / `redo`, saved recipes), and renderings of
+it (`view_image`, `compare`, `view_mask`, `measure`, `sample`, and
+`export_photo`, which writes the JPEG to a path you give). The renderings come
+from the app's own WebGL pipeline, in a headless Chrome or Edge the API starts
+on the first call that needs one and stops after five idle minutes; set
+`LLR_BROWSER` to its executable if it is not installed in the usual place.
+
+An edit made over MCP is the app's edit: one step of its undo history, saved
+at once, and shown live in a tab that has the photo open (which can undo it
+like any other step). The editing tools default to the photo open in the tab
+used last, so an agent can work on what you are looking at without being told
+its id.
+
+There is no authentication, as for the rest of the API: anything on this
+machine that can reach the port can edit, export and delete in the library.
 
 ## More
 

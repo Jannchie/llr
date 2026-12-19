@@ -121,14 +121,17 @@ export function parseRecipe(text: string): RecipeData | null {
 
 export type SavedRecipe = { name: string; data: RecipeData };
 const STORE = "llr.recipes";
+/** A list of saved recipes as stored (here, or by the API): the valid ones, upgraded. */
+export function parseSavedRecipes(raw: unknown): SavedRecipe[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(r => {
+    const data = typeof r?.name === "string" && r.name.trim() && r?.data ? upgrade(r.data) : null;
+    return data ? [{ name: r.name as string, data }] : [];
+  });
+}
 export function loadSavedRecipes(): SavedRecipe[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(STORE) ?? "[]");
-    if (!Array.isArray(raw)) return [];
-    return raw.flatMap(r => {
-      const data = typeof r?.name === "string" && r?.data ? upgrade(r.data) : null;
-      return data ? [{ name: r.name as string, data }] : [];
-    });
+    return parseSavedRecipes(JSON.parse(localStorage.getItem(STORE) ?? "[]"));
   } catch {
     return [];
   }

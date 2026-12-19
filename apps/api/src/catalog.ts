@@ -469,6 +469,14 @@ export class Catalog {
 
   // ── Edits ──
 
+  /** Which of `ids` have an edit stored, without reading the edits. */
+  editedIds(ids: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    const stmt = this.db.prepare("SELECT 1 FROM edits WHERE photo_id = ?");
+    for (const id of ids) if (stmt.get(id)) out.add(id);
+    return out;
+  }
+
   getEdit(photoId: string): EditRecord | null {
     const row = this.db.prepare("SELECT snapshot, history, history_index, liquify, updated_at FROM edits WHERE photo_id = ?").get(photoId) as Row | undefined;
     if (!row) return null;
@@ -486,14 +494,33 @@ export class Catalog {
     }
   }
 
-  putEdit(photoId: string, edit: Omit<EditRecord, "updatedAt">, updatedAt = Date.now()): void {
+  /** The photo's edit revision (its updatedAt); 0 when it has no edit stored. */
+  editRevision(photoId: string): number {
+    const row = this.db.prepare("SELECT updated_at FROM edits WHERE photo_id = ?").get(photoId) as Row | undefined;
+    return row ? num(row.updated_at) ?? 0 : 0;
+  }
+
+  /**
+   * Store the photo's edit; returns its new revision. The revision is the
+   * record's updatedAt, kept strictly increasing so two writes in one
+   * millisecond still differ. `base`: the revision the edit was made on
+   * (0: none stored) — if the stored one has moved on since, nothing is
+   * written and this throws a 409, so a writer working from a stale copy
+   * cannot silently undo a change it never saw. Without `base` it writes
+   * regardless (an import of edits from elsewhere).
+   */
+  putEdit(photoId: string, edit: Omit<EditRecord, "updatedAt">, { base, updatedAt = Date.now() }: { base?: number; updatedAt?: number } = {}): number {
     if (!this.getPhoto(photoId)) throw new CatalogError(404, "Unknown photo");
+    const current = this.editRevision(photoId);
+    if (base !== undefined && base !== current) throw new CatalogError(409, "The edit changed since it was read");
+    const revision = Math.max(updatedAt, current + 1);
     this.db.prepare(`
       INSERT INTO edits (photo_id, snapshot, history, history_index, liquify, updated_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(photo_id) DO UPDATE SET snapshot = excluded.snapshot, history = excluded.history,
         history_index = excluded.history_index, liquify = excluded.liquify, updated_at = excluded.updated_at
     `).run(photoId, JSON.stringify(edit.snapshot), JSON.stringify(edit.history), edit.historyIndex,
-      edit.liquify ? JSON.stringify(edit.liquify) : null, updatedAt);
+      edit.liquify ? JSON.stringify(edit.liquify) : null, revision);
+    return revision;
   }
 
   // ── Meta ──

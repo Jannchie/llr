@@ -137,19 +137,23 @@ describe("edits", () => {
   it("round-trips and upserts", () => {
     addPhoto("p");
     expect(catalog.getEdit("p")).toBeNull();
-    catalog.putEdit("p", { snapshot: { a: 1 }, history: [{ a: 0 }, { a: 1 }], historyIndex: 1 }, 5);
+    catalog.putEdit("p", { snapshot: { a: 1 }, history: [{ a: 0 }, { a: 1 }], historyIndex: 1 }, { updatedAt: 5 });
     expect(catalog.getEdit("p")).toEqual({ snapshot: { a: 1 }, history: [{ a: 0 }, { a: 1 }], historyIndex: 1, updatedAt: 5 });
-    catalog.putEdit("p", { snapshot: { a: 2 }, history: [{ a: 2 }], historyIndex: 0 }, 6);
+    catalog.putEdit("p", { snapshot: { a: 2 }, history: [{ a: 2 }], historyIndex: 0 }, { updatedAt: 6 });
     expect(catalog.getEdit("p")).toMatchObject({ snapshot: { a: 2 }, updatedAt: 6 });
+    // A write from a stale copy is refused; revisions only go up.
+    expect(() => catalog.putEdit("p", { snapshot: { a: 3 }, history: [{ a: 3 }], historyIndex: 0 }, { updatedAt: 7, base: 5 })).toThrow(/changed/);
+    expect(catalog.putEdit("p", { snapshot: { a: 3 }, history: [{ a: 3 }], historyIndex: 0 }, { updatedAt: 1, base: 6 })).toBe(7);
+    expect(catalog.editRevision("p")).toBe(7);
   });
 
   it("keeps the liquify stroke table beside the snapshots", () => {
     catalog.insertPhoto({ id: "p", folderId: ROOT_FOLDER_ID, name: "p.arw", ext: ".arw", size: 1 });
     const table = [{ mode: "push", points: [[0.5, 0.5]], radius: 0.1, strength: 1 }];
-    catalog.putEdit("p", { snapshot: { liquify: [0] }, history: [{ liquify: [] }, { liquify: [0] }], historyIndex: 1, liquify: table }, 5);
+    catalog.putEdit("p", { snapshot: { liquify: [0] }, history: [{ liquify: [] }, { liquify: [0] }], historyIndex: 1, liquify: table }, { updatedAt: 5 });
     expect(catalog.getEdit("p")).toEqual({ snapshot: { liquify: [0] }, history: [{ liquify: [] }, { liquify: [0] }], historyIndex: 1, liquify: table, updatedAt: 5 });
     // A record saved without one no longer has it.
-    catalog.putEdit("p", { snapshot: { a: 1 }, history: [{ a: 1 }], historyIndex: 0 }, 6);
+    catalog.putEdit("p", { snapshot: { a: 1 }, history: [{ a: 1 }], historyIndex: 0 }, { updatedAt: 6 });
     expect(catalog.getEdit("p")).not.toHaveProperty("liquify");
   });
 
@@ -224,7 +228,7 @@ describe("migration", () => {
       const v4 = new Catalog(path);
       v4.insertPhoto({ id: "p", folderId: ROOT_FOLDER_ID, name: "p.arw", ext: ".arw", size: 1 }, 4242);
       const inline = { liquify: [{ mode: "push", points: [[0.5, 0.5]], radius: 0.1, strength: 1 }] };
-      v4.putEdit("p", { snapshot: inline, history: [inline], historyIndex: 0 }, 7);
+      v4.putEdit("p", { snapshot: inline, history: [inline], historyIndex: 0 }, { updatedAt: 7 });
       v4.close();
 
       const raw = new DatabaseSync(path);
@@ -234,7 +238,7 @@ describe("migration", () => {
 
       const migrated = new Catalog(path);
       expect(migrated.getEdit("p")).toEqual({ snapshot: inline, history: [inline], historyIndex: 0, updatedAt: 7 });
-      migrated.putEdit("p", { snapshot: { liquify: [0] }, history: [{ liquify: [0] }], historyIndex: 0, liquify: inline.liquify }, 8);
+      migrated.putEdit("p", { snapshot: { liquify: [0] }, history: [{ liquify: [0] }], historyIndex: 0, liquify: inline.liquify }, { updatedAt: 8 });
       expect(migrated.getEdit("p")).toMatchObject({ liquify: inline.liquify });
       migrated.close();
     } finally {

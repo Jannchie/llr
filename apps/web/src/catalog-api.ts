@@ -5,6 +5,7 @@
 import { API } from "./api";
 import type { FolderRow } from "./catalogTree";
 import { packEdit, unpackEdit, type PersistedEdit, type StoredEdit } from "./edits";
+import { parseSavedRecipes, type SavedRecipe } from "./rendering/recipes";
 import type { Photo } from "./ui";
 
 export class ApiError extends Error {
@@ -93,16 +94,26 @@ export async function deletePhotos(ids: string[], opts: { keepalive?: boolean } 
 
 // ── Edits ──
 
-/** Null when nothing has been stored for the photo yet (it is at its defaults). */
-export async function getEdit<S>(id: string): Promise<PersistedEdit<S> | null> {
-  const { edit } = await request<{ edit: StoredEdit | null }>(`/photos/${id}/edit`);
-  return edit ? unpackEdit<S>(edit) : null;
+/**
+ * The photo's stored edit — null when there is none (it is at its defaults) —
+ * and its revision (0 for none), which a save names as its base.
+ */
+export async function getEdit<S>(id: string): Promise<{ edit: PersistedEdit<S> | null; revision: number }> {
+  const { edit } = await request<{ edit: (StoredEdit & { updatedAt?: number }) | null }>(`/photos/${id}/edit`);
+  return { edit: edit ? unpackEdit<S>(edit) : null, revision: edit?.updatedAt ?? 0 };
 }
 
-// `keepalive` lets the request outlive the page (the unload flush); the
-// browser caps such bodies at ~64 KB, which edits.ts fitForKeepalive respects.
-export async function putEdit<S>(id: string, edit: PersistedEdit<S>, opts: { keepalive?: boolean } = {}): Promise<void> {
-  await request(`/photos/${id}/edit`, json("PUT", packEdit(edit), { keepalive: opts.keepalive === true }));
+/**
+ * Store the photo's edit, made on revision `base`; answers the new revision.
+ * When the stored edit has moved on since `base` (another tab, an MCP
+ * client), nothing is written and this throws an ApiError with status 409.
+ * `keepalive` lets the request outlive the page (the unload flush); the
+ * browser caps such bodies at ~64 KB, which edits.ts fitForKeepalive respects.
+ */
+export async function putEdit<S>(id: string, edit: PersistedEdit<S>, base: number, opts: { keepalive?: boolean } = {}): Promise<number> {
+  const { revision } = await request<{ revision: number }>(`/photos/${id}/edit`,
+    json("PUT", { ...packEdit(edit), baseRevision: base }, { keepalive: opts.keepalive === true }));
+  return revision;
 }
 
 // The client's rendering of the photo's edit; answers with the record, whose
@@ -118,4 +129,14 @@ export type LegacyPhoto = { id: string; name: string; size: number; edit?: Persi
 
 export async function adoptLegacy(photos: LegacyPhoto[]): Promise<{ adopted: string[]; missing: string[] }> {
   return request("/catalog/adopt", json("POST", { photos }));
+}
+
+// ── Saved recipes: the library's, shared with MCP clients ──
+
+export async function getRecipes(): Promise<SavedRecipe[]> {
+  return parseSavedRecipes((await request<{ recipes: unknown }>("/recipes")).recipes);
+}
+
+export async function putRecipes(list: SavedRecipe[]): Promise<void> {
+  await request("/recipes", json("PUT", { recipes: list }));
 }

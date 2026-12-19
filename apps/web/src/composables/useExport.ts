@@ -81,7 +81,12 @@ export interface ExportPlan {
    * not open: its lens tables and size are only known once it is decoded). */
   params: Partial<EditParams> | ((meta: LinearMeta) => Partial<EditParams>);
   /** Decode size; absent = full resolution (an export). */
-  decode?: { halfSize: boolean; maxSize: number };
+  /**
+   * A smaller decode than the full-resolution export's. `cache` lets the
+   * worker keep it, for a caller that will render the same photo again soon
+   * (the MCP renderer); by default it is a one-off.
+   */
+  decode?: { halfSize: boolean; maxSize: number; cache?: boolean };
   curveLUT: Float32Array;
   profileLUT: (meta: LinearMeta) => ProfileCurve;
   /** Crop-aware output dims + source transform for the full-res frame. */
@@ -102,7 +107,7 @@ export async function renderPlan(plan: ExportPlan, out: RenderOutput): Promise<{
     // Full resolution for an export (no half-size, no cap); purpose keeps
     // this one-off decode out of the worker's caches.
     const lin = await fetchLinear({
-      sourceId: plan.sourceId, halfSize: plan.decode?.halfSize ?? false, maxSize: plan.decode?.maxSize ?? 0, purpose: "export",
+      sourceId: plan.sourceId, halfSize: plan.decode?.halfSize ?? false, maxSize: plan.decode?.maxSize ?? 0, ...(plan.decode?.cache ? {} : { purpose: "export" as const }),
       profileId: plan.profileId, dcpCode: plan.dcpCode, denoise: plan.denoise,
       ...plan.lookRequest, erase: plan.erase,
     });
@@ -236,7 +241,7 @@ export function useExport(opts: {
 }
 
 /** Render `plan` at full resolution as `file`, and have the server embed its edit (llr:* XMP + lossless LLR JSON) and the RAW's EXIF. */
-async function finishedJpeg(plan: ExportPlan, file: ExportFile): Promise<Blob> {
+export async function finishedJpeg(plan: ExportPlan, file: ExportFile): Promise<Blob> {
   const { blob, wideGamut } = await renderPlan(plan, { quality: file.quality, longEdge: file.longEdge, wideGamut: file.wideGamut });
   const fd = new FormData();
   fd.append("file", blob, "export.jpg");

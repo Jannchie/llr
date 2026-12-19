@@ -135,17 +135,24 @@ describe("putEdit / getEdit", () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it("survives a reload with its undo history and shared strokes", async () => {
-    let stored = "";
+    let stored: Record<string, unknown> = {};
+    let base: unknown;
     vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
-      if (init?.method === "PUT") { stored = init.body as string; return new Response('{"ok":true}'); }
-      return new Response(`{"edit":${stored}}`);
+      if (init?.method === "PUT") {
+        ({ baseRevision: base, ...stored } = JSON.parse(init.body as string) as Record<string, unknown>);
+        return new Response('{"ok":true,"revision":42}');
+      }
+      return new Response(JSON.stringify({ edit: { ...stored, updatedAt: 42 } }));
     });
     const { getEdit, putEdit } = await import("../catalog-api");
     const e = brushed(100);
     e.historyIndex = 70;   // undone part of the way
     e.snapshot = e.history[70];
-    await putEdit("p", trimEdit(e));
-    const back = (await getEdit<Snap>("p"))!;
+    expect(await putEdit("p", trimEdit(e), 7)).toBe(42);
+    expect(base).toBe(7);
+    const { edit, revision } = await getEdit<Snap>("p");
+    expect(revision).toBe(42);
+    const back = edit!;
     expect(back).toEqual(trimEdit(e));
     expect(back.history[back.historyIndex]).toEqual(back.snapshot);
     expect(back.history.at(-1)!.liquify[0]).toBe(back.history[1].liquify[0]);

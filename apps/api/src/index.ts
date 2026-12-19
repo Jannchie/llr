@@ -1,10 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { access, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -27,6 +27,11 @@ import {
 import { writeDailyBackup } from "./catalog-backup.js";
 import { markRemoved, sweepSessions } from "./sweep.js";
 import { killTree } from "./process-tree.js";
+import { handleMcpBody } from "./mcp.js";
+import { BRIDGE_BLOB_LIMIT, BrowserBridge } from "./mcp-bridge.js";
+import { createMcpHost } from "./mcp-tools.js";
+import { EditService, type FrameMeta } from "./edit-core.js";
+import { RendererHost } from "./renderer-host.js";
 import { Catalog, CatalogError, ROOT_FOLDER_ID, type PhotoMeta, type PhotoRow } from "./catalog.js";
 import {
   FOLDER_ID,
@@ -87,6 +92,7 @@ async function shutdown(reason: string): Promise<void> {
   setTimeout(() => process.exit(1), 8000).unref();
   server.close();
   server.closeAllConnections();
+  renderer.stop();
   await daemon.stop();
   catalog.close(); // checkpoints the WAL so the next open starts clean
   process.exit(0);
@@ -118,6 +124,28 @@ const SUPPORTED_EXTENSIONS = new Set([
   ".tif",
   ".tiff"
 ]);
+
+// The MCP endpoint (POST /mcp, mcp-tools.ts): edits changed here with the web
+// app's own semantics (edit-core.ts), pixels from a headless renderer this
+// server starts (renderer-host.ts), and the user's open tabs kept in step
+// over the bridge (mcp-bridge.ts).
+const bridge = new BrowserBridge();
+// Where the web app is served, for the renderer to load; the dev launcher says.
+const webUrl = process.env.LLR_WEB_URL ?? "http://127.0.0.1:41180";
+const renderer = new RendererHost(bridge, { webUrl, profileDir: resolve(cacheRoot, "renderer-profile") });
+const edits = new EditService(catalog, {
+  changed: id => bridge.broadcast({ type: "edit", id }),
+  recipesChanged: () => bridge.broadcast({ type: "recipes" }),
+  probe: (photo, snapshot) => probeFrame(photo.id, snapshot),
+});
+const mcpHost = createMcpHost({
+  catalog, bridge, renderer, edits, supportedExtensions: SUPPORTED_EXTENSIONS,
+  importFile: importSourceFile,
+  removePhotoDirs,
+  sessionDirFor,
+  writePreview: async (id, jpeg) => { await writePreview(id, jpeg); },
+  version: "0.1.0",
+});
 
 const JSON_BODY_LIMIT = 10 * 1024 * 1024;
 // An edited preview is a ~1000px JPEG: a few hundred KB.
@@ -241,12 +269,75 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     return;
   }
 
+  if (pathname === "/recipes") {
+    if (method === "GET") {
+      sendJson(response, { recipes: await edits.recipes() });
+      return;
+    }
+    if (method === "PUT") {
+      const body = await readJson<{ recipes?: unknown }>(request);
+      if (!Array.isArray(body.recipes)) throw new HttpError(400, "Expected recipes: [{name, data}]");
+      sendJson(response, { recipes: await edits.setRecipes(body.recipes) });
+      return;
+    }
+  }
+
+  if (pathname === "/mcp" || pathname.startsWith("/mcp/")) {
+    await routeMcp(pathname, method, url, request, response);
+    return;
+  }
+
   if (pathname.startsWith("/agent/")) {
     await routeAgent(pathname.slice("/agent/".length), method, request, response);
     return;
   }
 
   sendJson(response, { error: "Not found", path: pathname }, 404);
+}
+
+// MCP (mcp.ts): stateless Streamable HTTP, so every message is a POST answered
+// with JSON; there is no server-to-client stream to GET and no session to
+// DELETE. Under it, the bridge the open tabs hold to run the editor's tools.
+async function routeMcp(pathname: string, method: string, url: URL, request: IncomingMessage, response: ServerResponse): Promise<void> {
+  if (pathname === "/mcp") {
+    if (method !== "POST") {
+      response.writeHead(405, { allow: "POST", "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Method not allowed: this server is stateless, POST only" } }));
+      return;
+    }
+    const answer = await handleMcpBody(mcpHost, (await readJsonText(request)));
+    if (answer === null) response.writeHead(202).end();
+    else sendJson(response, answer);
+    return;
+  }
+  const tab = url.searchParams.get("tab") ?? "";
+  if (!/^[\w-]{1,64}$/.test(tab)) throw new HttpError(400, "Bad tab id");
+  if (method === "GET" && pathname === "/mcp/bridge") {
+    bridge.open(tab, url.searchParams.get("role") === "renderer" ? "renderer" : "user", response);
+    return;
+  }
+  if (method === "POST" && pathname === "/mcp/bridge/state") {
+    const body = await readJson<{ openPhoto?: unknown; active?: unknown }>(request);
+    const openPhoto = typeof body.openPhoto === "string" && isValidSourceId(body.openPhoto) ? body.openPhoto : body.openPhoto === null ? null : undefined;
+    if (!bridge.update(tab, { openPhoto, active: body.active === true })) throw new HttpError(404, "Tab is not connected");
+    sendJson(response, { ok: true });
+    return;
+  }
+  if (method === "POST" && pathname === "/mcp/bridge/result") {
+    const body = await readJson<{ id?: unknown; content?: unknown; error?: unknown }>(request);
+    if (typeof body.id !== "string") throw new HttpError(400, "Expected id");
+    const content = Array.isArray(body.content) ? body.content as never : undefined;
+    const error = typeof body.error === "string" ? body.error : undefined;
+    if (!bridge.result(tab, body.id, content, error)) throw new HttpError(404, "No pending call");
+    sendJson(response, { ok: true });
+    return;
+  }
+  const blobId = /^\/mcp\/bridge\/blob\/([\w-]{1,64})$/.exec(pathname)?.[1];
+  if (method === "PUT" && blobId) {
+    if (!bridge.blob(tab, blobId, await readBody(request, BRIDGE_BLOB_LIMIT))) throw new HttpError(404, "No pending call");
+    sendJson(response, { ok: true });
+    return;
+  }
+  throw new HttpError(404, "Not found");
 }
 
 // The editing assistant (see agent.ts). Bodies are JSON; /prompt answers with
@@ -416,11 +507,8 @@ async function routeCatalog(pathname: string, method: string, request: IncomingM
     if (request.headers["content-type"] !== "image/jpeg") {
       throw new HttpError(415, "Expected content-type: image/jpeg");
     }
-    const body = await readBody(request, PREVIEW_BODY_LIMIT);
-    const path = resolve(sessionDirFor(previewId), "edited.jpg");
-    await writeFile(`${path}.part`, body);
-    await rename(`${path}.part`, path);
-    sendJson(response, { photo: publicPhoto(catalog.setPreviewAt(previewId, Date.now())!) });
+    const photo = await writePreview(previewId, await readBody(request, PREVIEW_BODY_LIMIT));
+    sendJson(response, { photo: publicPhoto(photo) });
     return;
   }
 
@@ -433,9 +521,11 @@ async function routeCatalog(pathname: string, method: string, request: IncomingM
     return;
   }
   if (editId && method === "PUT") {
-    const body = await readJson<{ snapshot?: unknown; history?: unknown; historyIndex?: unknown; liquify?: unknown }>(request);
-    catalog.putEdit(editId, validateEdit(body));
-    sendJson(response, { ok: true });
+    const body = await readJson<{ snapshot?: unknown; history?: unknown; historyIndex?: unknown; liquify?: unknown; baseRevision?: unknown }>(request);
+    // `baseRevision`: the revision the edit was made on (catalog.putEdit); a
+    // stale one is a 409, and the client takes the stored edit instead.
+    const base = Number.isInteger(body.baseRevision) && (body.baseRevision as number) >= 0 ? body.baseRevision as number : undefined;
+    sendJson(response, { ok: true, revision: catalog.putEdit(editId, validateEdit(body), { base }) });
     return;
   }
 
@@ -463,6 +553,41 @@ async function routeCatalog(pathname: string, method: string, request: IncomingM
   }
 
   sendJson(response, { error: "Not found", path: pathname }, 404);
+}
+
+// Store a rendering of a photo's edit beside the camera's thumbnail, swapped
+// in whole so a reader never sees half.
+async function writePreview(id: string, jpeg: Buffer): Promise<PhotoRow> {
+  const path = resolve(sessionDirFor(id), "edited.jpg");
+  await writeFile(`${path}.part`, jpeg);
+  await rename(`${path}.part`, path);
+  const photo = catalog.setPreviewAt(id, Date.now());
+  if (!photo) throw new HttpError(404, "Unknown photo");
+  return photo;
+}
+
+// What a photo's decode says about it (its frame: size, lens tables, the Sony
+// look and DRO it offers), for editing it without a browser: a small decode,
+// pixels discarded, under the engine the edit asks for.
+async function probeFrame(id: string, snapshot: { profile?: unknown; dcp?: unknown }): Promise<FrameMeta> {
+  const { sessionDir, sourcePath } = await resolveSource(id);
+  const params = clampRenderParams({
+    sourceId: id, halfSize: true, maxSize: 512,
+    profileId: typeof snapshot.profile === "string" ? snapshot.profile : undefined,
+    dcpCode: typeof snapshot.dcp === "string" ? snapshot.dcp : undefined,
+  });
+  const outputPath = resolve(sessionDir, `linear-${randomUUID()}.bin`);
+  try {
+    const meta = await daemon.send({ command: "render-linear", ...decodeArgs(params, sourcePath, outputPath), purpose: params.purpose });
+    return {
+      width: Number(meta.width), height: Number(meta.height),
+      fullWidth: typeof meta.fullWidth === "number" ? meta.fullWidth : null,
+      fullHeight: typeof meta.fullHeight === "number" ? meta.fullHeight : null,
+      colorProfile: meta.colorProfile ?? null,
+    };
+  } finally {
+    await rm(outputPath, { force: true });
+  }
 }
 
 function folderIdFromBody(value: unknown): number {
@@ -538,19 +663,40 @@ async function handlePhotoUpload(request: IncomingMessage, response: ServerRespo
     return;
   }
 
+  const photo = await importSource({ name: file.name, size: file.size, folderId, lastModified },
+    async path => writeFile(path, Buffer.from(await file.arrayBuffer())));
+  sendJson(response, { photo: publicPhoto(photo) }, 201);
+}
+
+// A file on this machine, imported as an upload of it would be (MCP's import_photos).
+async function importSourceFile(path: string, folderId: number): Promise<PhotoRow> {
+  if (!catalog.getFolder(folderId)) throw new HttpError(404, "Unknown folder");
+  const ext = pickExtension(path);
+  if (!SUPPORTED_EXTENSIONS.has(ext)) throw new HttpError(415, `Unsupported extension: ${ext || "(none)"}`);
+  const st = await stat(path);
+  return importSource({ name: basename(path), size: st.size, folderId, lastModified: st.mtimeMs }, dest => copyFile(path, dest));
+}
+
+// Copy the bytes into a new session directory, insert the row, and ask the
+// worker for previews and metadata; nothing half-imported stays.
+async function importSource(
+  file: { name: string; size: number; folderId: number; lastModified: number },
+  write: (path: string) => Promise<void>,
+): Promise<PhotoRow> {
+  const { name, size, folderId, lastModified } = file;
+  const ext = pickExtension(name);
   const id = randomUUID();
   const sessionDir = resolve(sessionsRoot, id);
   await mkdir(sessionDir, { recursive: true });
   try {
     const sourcePath = resolve(sessionDir, `source${ext}`);
-    await writeFile(sourcePath, Buffer.from(await file.arrayBuffer()));
+    await write(sourcePath);
     // The original's own mtime, which is what the library's "modified" sort
     // and grouping mean; a file that arrived without one falls back to the
     // import's clock inside insertPhoto.
     const modifiedAt = Number.isFinite(lastModified) && lastModified > 0 ? lastModified : null;
-    catalog.insertPhoto({ id, folderId, name: file.name, ext, size: file.size, modifiedAt });
-    const photo = await extractPreviews(id, sourcePath, sessionDir, lastModified);
-    sendJson(response, { photo: publicPhoto(photo) }, 201);
+    catalog.insertPhoto({ id, folderId, name, ext, size, modifiedAt });
+    return await extractPreviews(id, sourcePath, sessionDir, lastModified);
   } catch (error) {
     // Nothing half-imported stays: no row without previews, no directory
     // without a row.
@@ -1079,11 +1225,15 @@ async function readBody(request: IncomingMessage, limit: number): Promise<Buffer
   return Buffer.concat(chunks);
 }
 
-async function readJson<T>(request: IncomingMessage): Promise<T> {
+async function readJsonText(request: IncomingMessage): Promise<string> {
   if (!isJsonContentType(request.headers["content-type"])) {
     throw new HttpError(415, "Expected content-type: application/json");
   }
-  const text = (await readBody(request, JSON_BODY_LIMIT)).toString("utf8");
+  return (await readBody(request, JSON_BODY_LIMIT)).toString("utf8");
+}
+
+async function readJson<T>(request: IncomingMessage): Promise<T> {
+  const text = await readJsonText(request);
   if (!text) {
     return {} as T;
   }
@@ -1168,7 +1318,7 @@ function setCors(request: IncomingMessage, response: ServerResponse): void {
     return;
   }
   response.setHeader("Access-Control-Allow-Origin", origin);
-  response.setHeader("Access-Control-Allow-Headers", "content-type");
+  response.setHeader("Access-Control-Allow-Headers", "content-type, mcp-protocol-version");
   response.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
 }
 

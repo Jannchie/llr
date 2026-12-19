@@ -36,6 +36,36 @@ export function trimEdit<S>(e: PersistedEdit<S>, cap = PERSIST_HISTORY_CAP): Per
 }
 
 /**
+ * `e` with `next` as a new step on top of its current one: the redo tail
+ * dropped, trimmed to the cap. `current` is what the photo shows now (its
+ * defaults when `e` is null); with `same`, one that is not yet a step of its
+ * own history (an edit the history has not caught up with) becomes one first,
+ * so undo comes back to it.
+ */
+export function pushStep<S>(e: PersistedEdit<S> | null, current: S, next: S, same?: (a: S, b: S) => boolean): PersistedEdit<S> {
+  const history = e ? e.history.slice(0, e.historyIndex + 1) : [current];
+  if (same && !same(history[history.length - 1], current)) history.push(current);
+  history.push(next);
+  return trimEdit({ snapshot: next, history, historyIndex: history.length - 1 });
+}
+
+/**
+ * Move `by` steps through `e`'s history (negative: undo), committing an edit
+ * made since the last step first, as the editor's undo does. `steps` is how
+ * far it moved; 0 when there was nowhere to go.
+ */
+export function stepEdit<S>(e: PersistedEdit<S>, by: number, same: (a: S, b: S) => boolean): { edit: PersistedEdit<S>; steps: number } {
+  const history = e.history.slice();
+  let index = e.historyIndex;
+  if (!same(history[index], e.snapshot)) {
+    history.splice(index + 1, history.length, e.snapshot);
+    index = history.length - 1;
+  }
+  const target = Math.min(history.length - 1, Math.max(0, index + by));
+  return { edit: { snapshot: history[target], history, historyIndex: target }, steps: Math.abs(target - index) };
+}
+
+/**
  * Shrink an edit until its JSON fits `budget` bytes, dropping history from
  * the oldest end (the same invariant as trimEdit). A snapshot that alone
  * exceeds the budget is returned with just its own history entry — the

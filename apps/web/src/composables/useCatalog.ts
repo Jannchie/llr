@@ -2,7 +2,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, type R
 import * as api from "../catalog-api";
 import { buildTree, pathOf, type FolderRow } from "../catalogTree";
 import { createEditSaver } from "../editSaver";
-import { trimEdit, type PersistedEdit } from "../edits";
+import { pushStep, type PersistedEdit } from "../edits";
 import { t } from "../i18n";
 import { GROUP_KEYS, SORT_KEYS, type GroupKey, type SortDir, type SortKey } from "../librarySort";
 import { clearState, clearThumbs, loadSession } from "../persistence";
@@ -74,6 +74,8 @@ export function useCatalog<S, V>(opts: {
   captureEdit: () => PersistedEdit<S>;
   /** Push an edit (null = defaults) into the live reactive state. */
   loadEdit: (e: PersistedEdit<S> | null) => void;
+  /** The open photo's edit was changed on the server (over MCP): show it, keeping the view as it is. */
+  adoptEdit: (e: PersistedEdit<S> | null) => void;
   /** Decode + render `id`'s pixels (the caller's loadSource). */
   loadPixels: (id: string, o: { resetView?: boolean }) => Promise<boolean>;
   /** Commit any debounced history entry before an image switch. */
@@ -126,7 +128,22 @@ export function useCatalog<S, V>(opts: {
   // there (editSaver.ts): a save that fails is retried until it lands, and
   // `saver.failing` — the footer's alert — stands for as long as it has not.
   // Not a toast: that sits over the footer, on top of the retry it would offer.
-  const saver = createEditSaver<S>({ edit: id => edits.get(id), put: api.putEdit });
+  // The stored revision each edit here was made on, sent with its save: the
+  // server refuses a save whose base has moved on (another tab, an MCP client
+  // changed it meanwhile), and this tab then takes the stored edit instead of
+  // writing over a change it never saw.
+  const revisions = new Map<string, number>();
+  const saver = createEditSaver<S>({
+    edit: id => edits.get(id),
+    put: async (id, e, init) => { revisions.set(id, await api.putEdit(id, e, revisions.get(id) ?? 0, init)); },
+    onConflict: id => { void adoptServerEdit(id, true).catch(fail); },
+  });
+  /** `id`'s stored edit, and the revision saves of it are made on. */
+  async function fetchEdit(id: string): Promise<PersistedEdit<S> | null> {
+    const { edit, revision } = await api.getEdit<S>(id);
+    revisions.set(id, revision);
+    return edit;
+  }
   let persistTimer = 0;
   // A removal inside its undo window: gone from every list here, untouched on
   // the server. `perFolder` is how many each folder lost, for the tree's counts;
@@ -233,12 +250,11 @@ export function useCatalog<S, V>(opts: {
       const photo = photosById.get(id) ?? await api.getPhoto(id);
       if (!photo) continue;
       let e = edits.get(id);
-      if (e === undefined) e = await api.getEdit<S>(id);
+      if (e === undefined) e = await fetchEdit(id);
       const current = e?.snapshot ?? base(photo);
       const next = update(current, photo);
       if (!next) continue;
-      const history = [...(e ? e.history.slice(0, e.historyIndex + 1) : [current]), next];
-      edits.set(id, trimEdit({ snapshot: next, history, historyIndex: history.length - 1 }));
+      edits.set(id, pushStep(e ?? null, current, next));
       saver.mark(id);
       done.push(id);
     }
@@ -246,12 +262,37 @@ export function useCatalog<S, V>(opts: {
     return done;
   }
 
+  /** The server changed `id`'s edit: take it as it now stands, live if it is the open photo. */
+  async function adoptServerEdit(id: string, conflict = false): Promise<void> {
+    // Not open and never loaded here: it is read when it is next needed.
+    if (id !== activeId.value && !edits.has(id)) return;
+    const e = await fetchEdit(id);
+    edits.set(id, e);
+    if (id !== activeId.value || pendingActivation) return;
+    // A change made here and not yet saved gives way to the stored edit, as
+    // one whose save was refused as stale (`conflict`) does: say so, rather
+    // than let it vanish.
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = 0;
+      conflict = true;
+    }
+    if (conflict) errorMessage.value = t("error.editConflict");
+    opts.adoptEdit(e);
+  }
+
+  /** Re-read one photo's record (its name or preview changed on the server). */
+  async function refreshPhoto(id: string): Promise<void> {
+    const p = await api.getPhoto(id);
+    if (p) apply(p);
+  }
+
   /** A photo's current edit snapshot (the live one for the open photo); null at defaults. */
   async function snapshotOf(id: string): Promise<S | null> {
     if (id === activeId.value) return opts.captureEdit().snapshot;
     let e = edits.get(id);
     if (e === undefined) {
-      e = await api.getEdit<S>(id);
+      e = await fetchEdit(id);
       edits.set(id, e);
     }
     return e?.snapshot ?? null;
@@ -285,7 +326,7 @@ export function useCatalog<S, V>(opts: {
       activePhoto.value = photo;
       let e = edits.get(id);
       if (e === undefined) {
-        e = await api.getEdit<S>(id);
+        e = await fetchEdit(id);
         if (stale()) return false;
         edits.set(id, e);
       }
@@ -421,6 +462,7 @@ export function useCatalog<S, V>(opts: {
     for (const id of gone) {
       photosById.delete(id);
       edits.delete(id);
+      revisions.delete(id);
       saver.forget(id);
       selectedIds.delete(id);
       invalidIds.delete(id);
@@ -776,8 +818,22 @@ export function useCatalog<S, V>(opts: {
   // Another tab may have imported or reorganised meanwhile; the catalog is
   // the truth, so coming back to this tab re-reads what it shows.
   function onVisible(): void {
-    if (document.visibilityState !== "visible" || importProgress.value) return;
+    if (document.visibilityState === "visible") reloadLibrary();
+  }
+  /**
+   * Re-read the tree, the open folder and the open photo's record from the
+   * catalog, which changed elsewhere. `removed`: photos known to be gone
+   * (deleted over MCP), forgotten here so no save for them is retried; the
+   * open photo among them closes.
+   */
+  function reloadLibrary(removed: readonly string[] = []): void {
+    if (removed.length) {
+      forgetPhotos([...removed]);
+      if (activeId.value && removed.includes(activeId.value)) clearActive();
+    }
+    if (importProgress.value) return;
     void refreshTree().then(() => selectFolder(selectedFolderId.value, { keepSelection: true })).catch(() => {});
+    if (activeId.value && !pendingActivation) void refreshPhoto(activeId.value).catch(() => {});
   }
   onMounted(() => document.addEventListener("visibilitychange", onVisible));
   onBeforeUnmount(() => document.removeEventListener("visibilitychange", onVisible));
@@ -791,6 +847,6 @@ export function useCatalog<S, V>(opts: {
     activateSource, selectSource, openPhoto, setView,
     selectFolder, toggleExpanded, createFolder, renameFolder, moveFolder, deleteFolder,
     removePhotos, pendingRemoval, undoRemoval, renamePhoto, movePhotos, importFiles, importDropped, importPickedDirectory,
-    savePreview, boot, updateEdits, snapshotOf,
+    savePreview, boot, updateEdits, snapshotOf, reloadLibrary, adoptServerEdit, refreshPhoto,
   };
 }

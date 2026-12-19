@@ -18,7 +18,7 @@ describe("writeDailyBackup", () => {
   it("copies what is committed, including what is still only in the WAL", () => {
     const catalog = new Catalog(join(dir, "catalog.db"));
     catalog.insertPhoto({ id: "p", folderId: ROOT_FOLDER_ID, name: "p.arw", ext: ".arw", size: 10 }, 1000);
-    catalog.putEdit("p", { snapshot: { exposure: 1 }, history: [], historyIndex: 0 }, 2000);
+    catalog.putEdit("p", { snapshot: { exposure: 1 }, history: [], historyIndex: 0 }, { updatedAt: 2000 });
 
     const written = writeDailyBackup(catalog, join(dir, "backups"), day(23));
     expect(written).toBe(join(dir, "backups", "catalog-2026-11-23.db"));

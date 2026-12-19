@@ -215,6 +215,45 @@ model with each prompt. The key is one saved from the model settings
 and never read back out — the browser is told only a saved key's last four
 characters), else the provider's usual env var.
 
+## MCP
+
+`POST /mcp` serves the library and the editor to outside agents (`mcp.ts`:
+JSON-RPC in the stateless form of Streamable HTTP; `mcp-stdio.ts` relays stdio
+clients to it), all of it run by the API (`mcp-tools.ts`), none of it needing
+a tab of the user's:
+
+- **Edits** are changed in the API with the web app's own code. Everything
+  that defines an edit without drawing it — the slider table, the assistant's
+  `set_edit` semantics, describe/diff, recipes, the packed edit form — lives
+  in `apps/web/src/editCore.ts`, which imports nothing that touches the DOM or
+  WebGL; the API loads that same file at runtime (`edit-core.ts`, under tsx),
+  so there is one implementation, not a port. `EditService` reads the
+  catalog's edit, applies a change as one history step and writes it back.
+  What an edit needs from the decode (size, lens tables, the Sony look and DRO
+  on offer) comes from a small `render-linear` probe, cached per photo and
+  engine. Saved recipes are the catalog's too (`GET/PUT /recipes`).
+- **Pixels** come from the WebGL pipeline, which stays the one source of
+  truth: the API starts a headless Chrome/Edge of its own (`renderer-host.ts`)
+  on the web app with `?renderer=1`. That page boots nothing; it holds an SSE
+  stream on `/mcp/bridge` (`mcp-bridge.ts`, `useMcpBridge`) and renders the
+  snapshots it is handed off-screen, as a batch export renders a photo that
+  is not open (`render_view`, `render_pair`, `render_measure`,
+  `render_sample`, `render_export`; an export's JPEG comes back as a PUT).
+  It is stopped after five idle minutes and with the API. After an edit
+  settles, the API has it render the photo's stored preview as well.
+- **The user's tabs** hold the same stream as `user`: they report the photo
+  they have open (the tools' default) and take the `edit`, `photo`,
+  `catalog` and `recipes` events that follow a change, so what they show and
+  their undo history stay the API's.
+- **Concurrent writers** — a tab and an MCP client on one photo — are kept
+  apart by the edit's revision (its `updatedAt`, strictly increasing). Every
+  write names the revision it was made on, and the catalog refuses one whose
+  base has moved on (`catalog.putEdit`, a 409 over HTTP). A tab whose save is
+  refused takes the stored edit, losing the change it made in that moment
+  rather than undoing one it never saw; the API's EditService, whose write
+  is refused because a tab saved between its read and its write, reads again
+  and applies its change on top.
+
 ## Testing
 
 Pure logic is tested where it lives: vitest for the web rendering maths,
