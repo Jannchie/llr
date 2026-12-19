@@ -74,6 +74,8 @@ export function useCatalog<S, V>(opts: {
   captureEdit: () => PersistedEdit<S>;
   /** Push an edit (null = defaults) into the live reactive state. */
   loadEdit: (e: PersistedEdit<S> | null) => void;
+  /** The open photo's edit was changed on the server (over MCP): show it, keeping the view as it is. */
+  adoptEdit: (e: PersistedEdit<S> | null) => void;
   /** Decode + render `id`'s pixels (the caller's loadSource). */
   loadPixels: (id: string, o: { resetView?: boolean }) => Promise<boolean>;
   /** Commit any debounced history entry before an image switch. */
@@ -126,7 +128,11 @@ export function useCatalog<S, V>(opts: {
   // there (editSaver.ts): a save that fails is retried until it lands, and
   // `saver.failing` — the footer's alert — stands for as long as it has not.
   // Not a toast: that sits over the footer, on top of the retry it would offer.
-  const saver = createEditSaver<S>({ edit: id => edits.get(id), put: api.putEdit });
+  const saver = createEditSaver<S>({ edit: id => held.has(id) ? undefined : edits.get(id), put: api.putEdit });
+  // Photos the server is about to change (flushEdit): nothing of theirs is
+  // saved from here until the change comes back (adoptServerEdit), or what
+  // this tab held would land on top of it.
+  const held = new Set<string>();
   let persistTimer = 0;
   // A removal inside its undo window: gone from every list here, untouched on
   // the server. `perFolder` is how many each folder lost, for the tree's counts;
@@ -160,7 +166,7 @@ export function useCatalog<S, V>(opts: {
   // snapshot with the committed history, so capturing mid-debounce would store
   // a snapshot that no history entry holds — undo would then jump two steps.
   function syncLiveToMap(id: string | null): void {
-    if (!id || id === pendingActivation) return;
+    if (!id || id === pendingActivation || held.has(id)) return;
     opts.flushPendingHistory();
     edits.set(id, opts.captureEdit());
     saver.mark(id);
@@ -244,6 +250,36 @@ export function useCatalog<S, V>(opts: {
     }
     persistNow();
     return done;
+  }
+
+  /**
+   * Save `id`'s edit now, ahead of a change the server is about to make to it,
+   * and hold further saves of it until that change arrives (or 10 s pass).
+   */
+  async function flushEdit(id: string): Promise<void> {
+    if (persistTimer) { clearTimeout(persistTimer); persistTimer = 0; }
+    syncLiveToMap(id);
+    const e = edits.get(id);
+    held.add(id);
+    setTimeout(() => held.delete(id), 10_000);
+    if (e) await api.putEdit(id, trimEdit(e));
+  }
+
+  /** The server changed `id`'s edit: take it as it now stands, live if it is the open photo. */
+  async function adoptServerEdit(id: string): Promise<void> {
+    try {
+      const e = await api.getEdit<S>(id);
+      edits.set(id, e);
+      if (id === activeId.value && !pendingActivation) opts.adoptEdit(e);
+    } finally {
+      held.delete(id);
+    }
+  }
+
+  /** Re-read one photo's record (its preview changed on the server). */
+  async function refreshPhoto(id: string): Promise<void> {
+    const p = await api.getPhoto(id);
+    if (p) apply(p);
   }
 
   /** A photo's current edit snapshot (the live one for the open photo); null at defaults. */
@@ -808,6 +844,6 @@ export function useCatalog<S, V>(opts: {
     activateSource, selectSource, openPhoto, setView,
     selectFolder, toggleExpanded, createFolder, renameFolder, moveFolder, deleteFolder,
     removePhotos, pendingRemoval, undoRemoval, renamePhoto, movePhotos, importFiles, importDropped, importPickedDirectory,
-    savePreview, boot, updateEdits, snapshotOf, reloadLibrary,
+    savePreview, boot, updateEdits, snapshotOf, reloadLibrary, flushEdit, adoptServerEdit, refreshPhoto,
   };
 }

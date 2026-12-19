@@ -124,14 +124,21 @@ Desktop's `claude_desktop_config.json`:
 { "mcpServers": { "llr": { "command": "npx", "args": ["tsx", "/path/to/llr/apps/api/src/mcp-stdio.ts"] } } }
 ```
 
-The library tools — folders, photos, `import_photos` from paths on this
-machine, stored previews, rename, move, delete — work on their own. Everything
-that renders or edits — `view_image`, `compare`, `measure`, `sample`,
-`get_edit`, `set_edit`, `apply_recipe`, `undo` / `redo`, and `export_photo`,
-which writes the JPEG to a path you give — runs in the open LLR tab, so keep
-one open: the photo a call names is opened there, and every change shows up
-live, enters the undo history and is saved like a hand edit. With several tabs
-open, the one used last runs them.
+Everything runs on the server; no LLR tab needs to be open. The tools cover
+the library (folders, photos, `import_photos` from paths on this machine,
+stored previews, rename, move, delete), the edit of any photo (`get_edit`,
+`set_edit`, `apply_recipe`, `undo` / `redo`, saved recipes), and renderings of
+it (`view_image`, `compare`, `view_mask`, `measure`, `sample`, and
+`export_photo`, which writes the JPEG to a path you give). The renderings come
+from the app's own WebGL pipeline, in a headless Chrome or Edge the API starts
+on the first call that needs one and stops after five idle minutes; set
+`LLR_BROWSER` to its executable if it is not installed in the usual place.
+
+An edit made over MCP is the app's edit: one step of its undo history, saved
+at once, and shown live in a tab that has the photo open (which can undo it
+like any other step). The editing tools default to the photo open in the tab
+used last, so an agent can work on what you are looking at without being told
+its id.
 
 There is no authentication, as for the rest of the API: anything on this
 machine that can reach the port can edit, export and delete in the library.

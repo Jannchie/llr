@@ -217,18 +217,36 @@ characters), else the provider's usual env var.
 
 ## MCP
 
-`POST /mcp` serves the same editor to outside agents (`mcp.ts`: JSON-RPC in
-the stateless form of Streamable HTTP; `mcp-stdio.ts` relays stdio clients to
-it). The library tools run in the API against the catalog (`mcp-tools.ts`).
-The editing tools cannot: the pixels, the live edit and its history are the
-browser's. So they take the assistant's route the other way round
-(`mcp-bridge.ts`, `useMcpBridge`): every open tab holds an SSE stream on
-`/mcp/bridge`, says which tools it offers (the assistant's, plus open, undo,
-redo and the export render), and runs a call it is sent against the live
-state, opening the photo the call names first. The tab used last gets the
-calls. An export's JPEG comes back up as a separate PUT, and the API writes
-it where the caller asked. A library change made over MCP is broadcast down
-the same streams, so the open tabs re-read the tree and drop deleted photos.
+`POST /mcp` serves the library and the editor to outside agents (`mcp.ts`:
+JSON-RPC in the stateless form of Streamable HTTP; `mcp-stdio.ts` relays stdio
+clients to it), all of it run by the API (`mcp-tools.ts`), none of it needing
+a tab of the user's:
+
+- **Edits** are changed in the API with the web app's own code. Everything
+  that defines an edit without drawing it — the slider table, the assistant's
+  `set_edit` semantics, describe/diff, recipes, the packed edit form — lives
+  in `apps/web/src/editCore.ts`, which imports nothing that touches the DOM or
+  WebGL; the API loads that same file at runtime (`edit-core.ts`, under tsx),
+  so there is one implementation, not a port. `EditService` reads the
+  catalog's edit, applies a change as one history step and writes it back.
+  What an edit needs from the decode (size, lens tables, the Sony look and DRO
+  on offer) comes from a small `render-linear` probe, cached per photo and
+  engine. Saved recipes are the catalog's too (`GET/PUT /recipes`).
+- **Pixels** come from the WebGL pipeline, which stays the one source of
+  truth: the API starts a headless Chrome/Edge of its own (`renderer-host.ts`)
+  on the web app with `?renderer=1`. That page boots nothing; it holds an SSE
+  stream on `/mcp/bridge` (`mcp-bridge.ts`, `useMcpBridge`) and renders the
+  snapshots it is handed off-screen, as a batch export renders a photo that
+  is not open (`render_view`, `render_pair`, `render_measure`,
+  `render_sample`, `render_export`; an export's JPEG comes back as a PUT).
+  It is stopped after five idle minutes and with the API. After an edit
+  settles, the API has it render the photo's stored preview as well.
+- **The user's tabs** hold the same stream as `user`: they report the photo
+  they have open (the tools' default), save on request before the API
+  changes that photo's edit (`flush_edit`; saves from the tab are held until
+  the change comes back, so neither side's write lands on the other's), and
+  take the `edit`, `photo`, `catalog` and `recipes` events that follow a
+  change, so what they show and their undo history stay the API's.
 
 ## Testing
 

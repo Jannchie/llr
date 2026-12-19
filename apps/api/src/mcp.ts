@@ -22,7 +22,7 @@ export type McpHost = {
   name: string;
   version: string;
   instructions?: string;
-  tools: () => McpToolSpec[];
+  tools: () => McpToolSpec[] | Promise<McpToolSpec[]>;
   /** Run a tool. A throw becomes an `isError` result, which the model reads; an unknown name is a protocol error. */
   call: (name: string, args: Record<string, unknown>) => Promise<McpToolResult>;
 };
@@ -69,7 +69,7 @@ async function handleOne(host: McpHost, message: unknown): Promise<JsonRpcRespon
     case "ping":
       return { jsonrpc: "2.0", id, result: {} };
     case "tools/list":
-      return { jsonrpc: "2.0", id, result: { tools: host.tools() } };
+      return { jsonrpc: "2.0", id, result: { tools: await host.tools() } };
     case "tools/call": {
       if (typeof params.name !== "string") return errorOf(id, INVALID_PARAMS, "Expected a tool name");
       const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)

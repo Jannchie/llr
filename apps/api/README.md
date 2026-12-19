@@ -32,8 +32,9 @@ the user's disk are never touched).
 | PUT / DELETE | `/agent/keys/:provider` | Save or forget a provider's API key (never read back) |
 | POST | `/agent/(prompt\|tool-result\|steer\|abort\|reset)` | The assistant's loop; `prompt` answers as SSE |
 | POST | `/mcp` | MCP (JSON-RPC, stateless Streamable HTTP): the library and editor tools |
-| GET | `/mcp/bridge?tab=` | An open tab's event stream: the MCP calls it is to run |
-| POST / PUT | `/mcp/bridge/(register\|result\|blob/:id)` | A tab's tools, its answer to a call, a file the call produced |
+| GET | `/mcp/bridge?tab=&role=` | A page's event stream: the renderer's calls (`role=renderer`), or a user tab's change notices |
+| POST / PUT | `/mcp/bridge/(state\|result\|blob/:id)` | A user tab's open photo, a page's answer to a call, a file the call produced |
+| GET / PUT | `/recipes` | The saved recipes |
 
 `/render-linear` responds with `[u32 header length][JSON header][pixels]`,
 pixels in the header's `dtype` (float16 today), streamed from disk. The frame

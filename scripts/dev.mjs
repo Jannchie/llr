@@ -32,6 +32,10 @@ const lan = process.argv.includes("--lan");
 // instance; the API's port is the PORT env var).
 const viteArgs = process.argv.slice(2).filter((arg) => arg !== "--lan");
 const GRACE_MS = 10_000;
+// Where Vite serves the web app (its --port, else vite.config's), for the
+// API's headless renderer to load (apps/api/src/renderer-host.ts).
+const portArg = viteArgs.indexOf("--port");
+const webPort = portArg >= 0 ? viteArgs[portArg + 1] : "41180";
 
 const specs = [
   {
@@ -51,7 +55,7 @@ const specs = [
 const children = specs.map((spec) => {
   const child = spawn(process.execPath, spec.args, {
     cwd: spec.cwd,
-    env: { ...process.env, FORCE_COLOR: process.env.FORCE_COLOR ?? "1" },
+    env: { ...process.env, FORCE_COLOR: process.env.FORCE_COLOR ?? "1", LLR_WEB_URL: process.env.LLR_WEB_URL ?? `http://127.0.0.1:${webPort}` },
     // stdin stays an open pipe that is never written: Vite stops when its
     // stdin ends, which here means exactly "the launcher is gone".
     stdio: ["pipe", "pipe", "pipe", "ipc"],

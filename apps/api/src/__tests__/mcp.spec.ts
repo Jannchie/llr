@@ -63,45 +63,54 @@ function fakeResponse() {
 }
 
 describe("browser bridge", () => {
-  const spec = { name: "view_image", description: "look", inputSchema: { type: "object" } };
-
-  it("sends a call to the tab used last and settles it with the tab's answer, blob included", async () => {
+  it("runs calls in the renderer and settles them with its answer, blob included", async () => {
     const bridge = new BrowserBridge();
-    const a = fakeResponse();
-    const b = fakeResponse();
-    bridge.open("a", a as unknown as ServerResponse);
-    bridge.open("b", b as unknown as ServerResponse);
-    await bridge.register("a", [spec], true);
-    expect(bridge.tools()).toEqual([spec]);
-    const pending = bridge.call("view_image", { x: 1 });
-    expect(a.frames).toMatchObject([{ type: "call", name: "view_image", args: { x: 1 } }]);
-    expect(b.frames).toEqual([]);
-    const id = (a.frames[0] as { id: string }).id;
-    expect(bridge.result("b", id, [], undefined)).toBe(false); // not b's call
-    expect(bridge.blob("a", id, Buffer.from("jpg"))).toBe(true);
-    expect(bridge.result("a", id, [{ type: "text", text: "ok" }], undefined)).toBe(true);
+    const user = fakeResponse();
+    const renderer = fakeResponse();
+    bridge.open("u", "user", user as unknown as ServerResponse);
+    await expect(bridge.call("render_view", {})).rejects.toThrow(/not running/);
+    bridge.open("r", "renderer", renderer as unknown as ServerResponse);
+    expect(bridge.hasRenderer()).toBe(true);
+    const pending = bridge.call("render_view", { x: 1 });
+    expect(renderer.frames).toMatchObject([{ type: "call", name: "render_view", args: { x: 1 } }]);
+    expect(user.frames).toEqual([]);
+    const id = (renderer.frames[0] as { id: string }).id;
+    expect(bridge.result("u", id, [], undefined)).toBe(false); // not the user tab's call
+    expect(bridge.blob("r", id, Buffer.from("jpg"))).toBe(true);
+    expect(bridge.result("r", id, [{ type: "text", text: "ok" }], undefined)).toBe(true);
     const out = await pending;
     expect(out.content).toEqual([{ type: "text", text: "ok" }]);
     expect(out.blob?.toString()).toBe("jpg");
   });
 
-  it("fails calls in flight when their tab goes away, and refuses calls with no tab", async () => {
+  it("knows the photo open in the user's tab used last, and asks only the tabs holding a photo", async () => {
     const bridge = new BrowserBridge();
-    await expect(bridge.call("view_image", {})).rejects.toThrow(/No LLR tab/);
     const a = fakeResponse();
-    bridge.open("a", a as unknown as ServerResponse);
-    const pending = bridge.call("view_image", {});
-    a.end();
-    await expect(pending).rejects.toThrow(/closed or reloaded/);
-    expect(bridge.connected()).toBe(false);
+    const b = fakeResponse();
+    bridge.open("a", "user", a as unknown as ServerResponse);
+    bridge.open("b", "user", b as unknown as ServerResponse);
+    bridge.update("a", { openPhoto: "p1", active: true });
+    bridge.update("b", { openPhoto: "p2" });
+    expect(bridge.openPhoto()).toBe("p1");
+    const asked = bridge.callHolders("p2", "flush_edit", { photo: "p2" }, 1000);
+    expect(a.frames).toEqual([]);
+    expect(b.frames).toMatchObject([{ type: "call", name: "flush_edit" }]);
+    bridge.result("b", (b.frames[0] as { id: string }).id, [], undefined);
+    await asked;
+    bridge.broadcast({ type: "edit", id: "p2" });
+    expect(a.frames).toMatchObject([{ type: "edit", id: "p2" }]);
   });
 
-  it("passes on an error the tab reports", async () => {
+  it("fails calls in flight when their page goes away, and passes on an error it reports", async () => {
     const bridge = new BrowserBridge();
-    const a = fakeResponse();
-    bridge.open("a", a as unknown as ServerResponse);
-    const pending = bridge.call("set_edit", {});
-    bridge.result("a", (a.frames[0] as { id: string }).id, undefined, "No image is loaded");
-    await expect(pending).rejects.toThrow("No image is loaded");
+    const r = fakeResponse();
+    bridge.open("r", "renderer", r as unknown as ServerResponse);
+    const failing = bridge.call("render_view", {});
+    bridge.result("r", (r.frames[0] as { id: string }).id, undefined, "WebGL2 unavailable");
+    await expect(failing).rejects.toThrow("WebGL2 unavailable");
+    const pending = bridge.call("render_view", {});
+    r.end();
+    await expect(pending).rejects.toThrow(/went away/);
+    expect(bridge.hasRenderer()).toBe(false);
   });
 });

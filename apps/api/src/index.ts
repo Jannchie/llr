@@ -30,6 +30,8 @@ import { killTree } from "./process-tree.js";
 import { handleMcpBody } from "./mcp.js";
 import { BRIDGE_BLOB_LIMIT, BrowserBridge } from "./mcp-bridge.js";
 import { createMcpHost } from "./mcp-tools.js";
+import { EditService, isSavedRecipe, type FrameMeta } from "./edit-core.js";
+import { RendererHost } from "./renderer-host.js";
 import { Catalog, CatalogError, ROOT_FOLDER_ID, type PhotoMeta, type PhotoRow } from "./catalog.js";
 import {
   FOLDER_ID,
@@ -90,6 +92,7 @@ async function shutdown(reason: string): Promise<void> {
   setTimeout(() => process.exit(1), 8000).unref();
   server.close();
   server.closeAllConnections();
+  renderer.stop();
   await daemon.stop();
   catalog.close(); // checkpoints the WAL so the next open starts clean
   process.exit(0);
@@ -122,15 +125,27 @@ const SUPPORTED_EXTENSIONS = new Set([
   ".tiff"
 ]);
 
-// The MCP endpoint (POST /mcp) and the bridge to the open tabs that run its
-// editing tools (mcp-bridge.ts, mcp-tools.ts).
-const bridge = new BrowserBridge(resolve(cacheRoot, "mcp-browser-tools.json"));
-void bridge.load();
+// The MCP endpoint (POST /mcp, mcp-tools.ts): edits changed here with the web
+// app's own semantics (edit-core.ts), pixels from a headless renderer this
+// server starts (renderer-host.ts), and the user's open tabs kept in step
+// over the bridge (mcp-bridge.ts).
+const bridge = new BrowserBridge();
+// Where the web app is served, for the renderer to load; the dev launcher says.
+const webUrl = process.env.LLR_WEB_URL ?? "http://127.0.0.1:41180";
+const renderer = new RendererHost(bridge, { webUrl, profileDir: resolve(cacheRoot, "renderer-profile") });
+const edits = new EditService(catalog, {
+  // A tab holding the photo saves what it has not yet, so the change lands on it.
+  beforeChange: id => bridge.callHolders(id, "flush_edit", { photo: id }, 5000),
+  changed: id => bridge.broadcast({ type: "edit", id }),
+  recipesChanged: () => bridge.broadcast({ type: "recipes" }),
+  probe: (photo, snapshot) => probeFrame(photo.id, snapshot),
+});
 const mcpHost = createMcpHost({
-  catalog, bridge, supportedExtensions: SUPPORTED_EXTENSIONS,
+  catalog, bridge, renderer, edits, supportedExtensions: SUPPORTED_EXTENSIONS,
   importFile: (path, folderId) => importSourceFile(path, folderId),
   removePhotoDirs: ids => removePhotoDirs(ids),
   sessionDirFor: id => sessionDirFor(id),
+  writePreview: async (id, jpeg) => { await writePreview(id, jpeg); },
   version: "0.1.0",
 });
 
@@ -256,6 +271,20 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     return;
   }
 
+  if (pathname === "/recipes") {
+    if (method === "GET") {
+      sendJson(response, { recipes: edits.recipes() });
+      return;
+    }
+    if (method === "PUT") {
+      const body = await readJson<{ recipes?: unknown }>(request);
+      if (!Array.isArray(body.recipes) || !body.recipes.every(isSavedRecipe)) throw new HttpError(400, "Expected recipes: [{name, data}]");
+      edits.setRecipes(body.recipes);
+      sendJson(response, { recipes: edits.recipes() });
+      return;
+    }
+  }
+
   if (pathname === "/mcp" || pathname.startsWith("/mcp/")) {
     await routeMcp(pathname, method, url, request, response);
     return;
@@ -286,13 +315,13 @@ async function routeMcp(pathname: string, method: string, url: URL, request: Inc
   const tab = url.searchParams.get("tab") ?? "";
   if (!/^[\w-]{1,64}$/.test(tab)) throw new HttpError(400, "Bad tab id");
   if (method === "GET" && pathname === "/mcp/bridge") {
-    bridge.open(tab, response);
+    bridge.open(tab, url.searchParams.get("role") === "renderer" ? "renderer" : "user", response);
     return;
   }
-  if (method === "POST" && pathname === "/mcp/bridge/register") {
-    const body = await readJson<{ tools?: unknown; active?: unknown }>(request);
-    if (body.tools !== undefined && !Array.isArray(body.tools)) throw new HttpError(400, "Expected tools");
-    if (!await bridge.register(tab, body.tools as never, body.active === true)) throw new HttpError(404, "Tab is not connected");
+  if (method === "POST" && pathname === "/mcp/bridge/state") {
+    const body = await readJson<{ openPhoto?: unknown; active?: unknown }>(request);
+    const openPhoto = typeof body.openPhoto === "string" && isValidSourceId(body.openPhoto) ? body.openPhoto : body.openPhoto === null ? null : undefined;
+    if (!bridge.update(tab, { openPhoto, active: body.active === true })) throw new HttpError(404, "Tab is not connected");
     sendJson(response, { ok: true });
     return;
   }
@@ -481,11 +510,8 @@ async function routeCatalog(pathname: string, method: string, request: IncomingM
     if (request.headers["content-type"] !== "image/jpeg") {
       throw new HttpError(415, "Expected content-type: image/jpeg");
     }
-    const body = await readBody(request, PREVIEW_BODY_LIMIT);
-    const path = resolve(sessionDirFor(previewId), "edited.jpg");
-    await writeFile(`${path}.part`, body);
-    await rename(`${path}.part`, path);
-    sendJson(response, { photo: publicPhoto(catalog.setPreviewAt(previewId, Date.now())!) });
+    const photo = await writePreview(previewId, await readBody(request, PREVIEW_BODY_LIMIT));
+    sendJson(response, { photo: publicPhoto(photo) });
     return;
   }
 
@@ -528,6 +554,41 @@ async function routeCatalog(pathname: string, method: string, request: IncomingM
   }
 
   sendJson(response, { error: "Not found", path: pathname }, 404);
+}
+
+// Store a rendering of a photo's edit beside the camera's thumbnail, swapped
+// in whole so a reader never sees half.
+async function writePreview(id: string, jpeg: Buffer): Promise<PhotoRow> {
+  const path = resolve(sessionDirFor(id), "edited.jpg");
+  await writeFile(`${path}.part`, jpeg);
+  await rename(`${path}.part`, path);
+  const photo = catalog.setPreviewAt(id, Date.now());
+  if (!photo) throw new HttpError(404, "Unknown photo");
+  return photo;
+}
+
+// What a photo's decode says about it (its frame: size, lens tables, the Sony
+// look and DRO it offers), for editing it without a browser: a small decode,
+// pixels discarded, under the engine the edit asks for.
+async function probeFrame(id: string, snapshot: { profile?: unknown; dcp?: unknown }): Promise<FrameMeta> {
+  const { sessionDir, sourcePath } = await resolveSource(id);
+  const params = clampRenderParams({
+    sourceId: id, halfSize: true, maxSize: 512,
+    profileId: typeof snapshot.profile === "string" ? snapshot.profile : undefined,
+    dcpCode: typeof snapshot.dcp === "string" ? snapshot.dcp : undefined,
+  });
+  const outputPath = resolve(sessionDir, `linear-${randomUUID()}.bin`);
+  try {
+    const meta = await daemon.send({ command: "render-linear", ...decodeArgs(params, sourcePath, outputPath), purpose: params.purpose });
+    return {
+      width: Number(meta.width), height: Number(meta.height),
+      fullWidth: typeof meta.fullWidth === "number" ? meta.fullWidth : null,
+      fullHeight: typeof meta.fullHeight === "number" ? meta.fullHeight : null,
+      colorProfile: meta.colorProfile ?? null,
+    };
+  } finally {
+    await rm(outputPath, { force: true });
+  }
 }
 
 function folderIdFromBody(value: unknown): number {
