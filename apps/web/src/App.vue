@@ -3580,7 +3580,12 @@ const OFFSCREEN_EDGE = 2048;
 async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number, { matte, region, notes }: FrameView & { notes?: string[] } = {}): Promise<Blob> {
   // The MCP renderer looks at the same photo again and again (view, compare's
   // two sides, measure, the preview after an edit): its decodes are kept.
-  const plan = { ...await offscreenPlan(id, settings, { matte, notes }), decode: { halfSize: true, maxSize: OFFSCREEN_EDGE, cache: RENDERER } };
+  // A region too small to fill `maxEdge` from the usual decode is cut from the
+  // full-resolution one the editor shows, so a close look at a face judges the
+  // real grain and denoise rather than an upscaled thumbnail.
+  const full = !!region && maxEdge / Math.max(region.w, region.h) > OFFSCREEN_EDGE;
+  const decode = full ? { halfSize: false, maxSize: 0, cache: RENDERER } : { halfSize: true, maxSize: OFFSCREEN_EDGE, cache: RENDERER };
+  const plan = { ...await offscreenPlan(id, settings, { matte, notes }), decode };
   return (await renderPlan(plan, { maxEdge, quality: 0.85, window: region })).blob;
 }
 
