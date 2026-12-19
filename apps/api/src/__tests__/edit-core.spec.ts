@@ -124,6 +124,18 @@ describe("edits changed on the server", () => {
     expect(stored.history).toHaveLength(3);
   });
 
+  it("reads a photo's edit after a change to it already under way", async () => {
+    // set_edit probes the photo's frame before it writes; hold the probe there.
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const slow = new EditService(catalog, { changed: () => {}, recipesChanged: () => {}, probe: async () => { await held; return META; } });
+    const change = slow.mutate(photo, (s, f, c) => c.assistantEditOf(s, { sliders: { exposure: 0.7 } }, f));
+    const seen = slow.snapshot(photo);
+    release();
+    await change;
+    expect(((await seen) as { recipe: { exposure: number } }).recipe.exposure).toBe(0.7);
+  });
+
   it("keeps the saved recipes in the catalog", async () => {
     const c = await service.core();
     const s = c.assistantEditOf(c.normalizeSnapshot(c.defaultSnapshot()), { sliders: { contrast: 30 } }, (await service.read(photo)).frame);
