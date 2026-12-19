@@ -206,7 +206,11 @@ export const effectiveLookOf = (s: NormalizedSnapshot, f: AssistantFrame): LookT
   (s.bypass.includes("look") ? null : s.look) ?? f.look?.asShot ?? ZERO_LOOK;
 
 export function describeSnapshot(s: NormalizedSnapshot, f: AssistantFrame): unknown {
-  const [iw, ih] = imageDims(f.srcW, f.srcH, s.crop.orientation);
+  // The frame as the edit orients it, at full size: the decode it was read
+  // from may be a thumbnail's (a probe, the preview).
+  const [ow, oh] = imageDims(f.srcW, f.srcH, s.crop.orientation);
+  const [long, short] = [Math.max(f.fullW, f.fullH), Math.min(f.fullW, f.fullH)];
+  const [iw, ih] = !long ? [ow, oh] : ow >= oh ? [long, short] : [short, long];
   const dro = s.dro ?? f.dro?.asShot ?? 0;
   return {
     image: { width: f.fullW, height: f.fullH, orientedWidth: iw, orientedHeight: ih, name: f.name },
@@ -223,14 +227,7 @@ export function describeSnapshot(s: NormalizedSnapshot, f: AssistantFrame): unkn
     },
     curve: s.curve,
     crop: { cx: s.crop.cx, cy: s.crop.cy, w: s.crop.w, h: s.crop.h, angle: s.crop.angle, orientation: s.crop.orientation, flipH: s.crop.flipH, flipV: s.crop.flipV, aspect: s.aspect },
-    // In the schema's units: hues in degrees, radial feather 0..100.
-    masks: s.masks.map(g => ({
-      ...g,
-      components: g.components.map(c =>
-        c.type === "color" ? { ...c, hue: deg(c.hue), hueWidth: deg(c.hueWidth) }
-        : c.type === "radial" ? { ...c, feather: Math.round(c.feather * 100) }
-        : c),
-    })),
+    masks: s.masks.map(schemaMask),
     // Sony renders only: the look, its tweaks on the panel scale, and DRO.
     // Null says the engine has no such stage rather than that it is off.
     look: f.look ? {
@@ -251,6 +248,55 @@ export function describeSnapshot(s: NormalizedSnapshot, f: AssistantFrame): unkn
 }
 
 
+// A mask in set_edit's units: hues in degrees, radial feather 0..100.
+function schemaMask(g: MaskGroup): MaskGroup {
+  return {
+    ...g,
+    components: g.components.map(c =>
+      c.type === "color" ? { ...c, hue: deg(c.hue), hueWidth: deg(c.hueWidth) }
+      : c.type === "radial" ? { ...c, feather: Math.round(c.feather * 100) }
+      : c),
+  };
+}
+
+// One mask on one line, for a diff to read: `"face" radial(cx 0.48 cy 0.39 …)
+// + luminance(…) → exposure 0.25, shadows 8`. Brush strokes are counted, not listed.
+function maskLine(g: MaskGroup): string {
+  const n = (v: unknown) => typeof v === "number" ? String(+v.toFixed(3)) : String(v);
+  const comps = schemaMask(g).components.map((c, i) => {
+    const { type, op, invert, ...rest } = c as MaskComponent & Record<string, unknown>;
+    const params = type === "brush" ? `${(c as { strokes: unknown[] }).strokes.length} strokes`
+      : Object.entries(rest).map(([k, v]) => `${k} ${n(v)}`).join(" ");
+    return `${i ? `${op} ` : ""}${invert ? "inverted " : ""}${type}(${params})`;
+  }).join(" ");
+  const adjust = Object.entries(g.adjust).filter(([, v]) => v !== 0).map(([k, v]) => `${k} ${n(v)}`).join(", ");
+  return `${g.name ? `"${g.name}" ` : ""}${g.enabled ? "" : "(off) "}${g.invert ? "inverted " : ""}${comps} → ${adjust || "no adjustment"}`;
+}
+
+/**
+ * describeSnapshot with only what differs from a fresh edit of the photo: the
+ * slider values that moved (their ranges are set_edit's schema), the HSL bands
+ * and grading wheels in use, a curve, crop or lens-blur focus that is not the
+ * default, and the masks. The Sony look and denoise stay whole — their ranges
+ * depend on the body. For a reader that has the schema and wants the state.
+ */
+export function describeChanges(s: NormalizedSnapshot, f: AssistantFrame): unknown {
+  type Desc = Record<string, unknown> & { sliders: Record<string, { value: number }>; hsl: Record<string, Record<string, number>>; grading: Record<string, unknown> };
+  const now = describeSnapshot(s, f) as Desc;
+  const base = describeSnapshot(normalizeSnapshot(defaultSnapshot(f.name)), f) as Desc;
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const out: Record<string, unknown> = { image: now.image };
+  out.sliders = Object.fromEntries(Object.entries(now.sliders)
+    .filter(([k, v]) => !same(v.value, base.sliders[k]?.value)).map(([k, v]) => [k, v.value]));
+  const hsl = Object.fromEntries(Object.entries(now.hsl).filter(([, v]) => Object.values(v).some(x => x !== 0)));
+  if (Object.keys(hsl).length) out.hsl = hsl;
+  for (const key of ["grading", "curve", "crop", "lensBlurFocus"] as const) if (!same(now[key], base[key])) out[key] = now[key];
+  if ((now.masks as unknown[]).length) out.masks = now.masks;
+  out.look = now.look;
+  out.denoise = now.denoise;
+  return out;
+}
+
 // The edit as flat "path → value" pairs, so two snapshots diff line by line
 // (exposure 0 → 0.4) instead of the model re-reading the whole state.
 function flattenEdit(s: Snapshot, f?: AssistantFrame | null): Record<string, unknown> {
@@ -263,7 +309,7 @@ function flattenEdit(s: Snapshot, f?: AssistantFrame | null): Record<string, unk
   for (const k of ["rgb", "red", "green", "blue"] as const) out[`curve.${k}`] = JSON.stringify(s.curve[k]);
   for (const k of ["cx", "cy", "w", "h", "angle", "orientation", "flipH", "flipV"] as const) out[`crop.${k}`] = s.crop[k];
   out["crop.aspect"] = s.aspect;
-  out.masks = JSON.stringify(s.masks ?? []);
+  (s.masks ?? []).forEach((g, i) => { out[`masks[${i}]`] = maskLine(g); });
   out["look.style"] = s.lookStyle ?? f?.look?.asShotStyle ?? "";
   for (const k of LOOK_TWEAK_ORDER) out[`look.${k}`] = (s.look ?? f?.look?.asShot)?.[k];
   out["look.advancedColour"] = s.sonyAdvancedColour ?? false;
@@ -276,7 +322,8 @@ function flattenEdit(s: Snapshot, f?: AssistantFrame | null): Record<string, unk
 export function diffEdit(before: Snapshot, after: Snapshot, f?: AssistantFrame | null): Record<string, { from: unknown; to: unknown }> {
   const a = flattenEdit(before, f), b = flattenEdit(after, f);
   const changed: Record<string, { from: unknown; to: unknown }> = {};
-  for (const k of Object.keys(b)) if (a[k] !== b[k]) changed[k] = { from: a[k], to: b[k] };
+  // A mask added or removed is a key only one side has: null on the other.
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (a[k] !== b[k]) changed[k] = { from: a[k] ?? null, to: b[k] ?? null };
   return changed;
 }
 

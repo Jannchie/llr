@@ -156,8 +156,8 @@ function toolSpecs(c: EditCore): McpToolSpec[] {
     // ── Editing ──
     {
       name: "get_edit",
-      description: "The photo's current edit: every slider with its range and default, HSL, colour grading, tone curve, crop, masks, the Sony Creative Look / DRO when the shot renders through the Sony engine, denoise, and the image dimensions.",
-      inputSchema: obj({ photo: PHOTO }), annotations: readOnly,
+      description: "The photo's current edit: the image dimensions, then what differs from a fresh edit — slider values, HSL bands and grading in use, a tone curve, crop or lens-blur focus that is not the default, and the masks — plus the Sony Creative Look / DRO (when the shot renders through the Sony engine) and denoise in full. Slider ranges are set_edit's schema. `full: true` lists every field with its range and default instead.",
+      inputSchema: obj({ photo: PHOTO, full: { type: "boolean" } }), annotations: readOnly,
     },
     {
       name: "set_edit",
@@ -463,7 +463,8 @@ export function createMcpHost(ctx: McpContext): McpHost {
       const p = target(args.photo);
       const c = await edits.core();
       const { snapshot, frame } = await edits.read(p);
-      return textResult({ photo: p.id, ...(c.describeSnapshot(snapshot, frame) as object) });
+      const describe = args.full === true ? c.describeSnapshot : c.describeChanges;
+      return textResult({ photo: p.id, ...(describe(snapshot, frame) as object) });
     },
     async set_edit(args) {
       const p = target(args.photo);

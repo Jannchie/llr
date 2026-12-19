@@ -281,7 +281,13 @@ async function postFramed<M>(path: string, body: Record<string, unknown>, signal
     res = await fetch(`${API}/${path}`, init);
   }
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    // The API answers errors as {"error": "..."}; the message is what matters.
+    const text = await res.text();
+    let message = text;
+    try { message = (JSON.parse(text) as { error?: string }).error ?? text; } catch { /* not JSON */ }
+    throw new Error(message);
+  }
   const buf = await res.arrayBuffer();
   const headerLen = new DataView(buf).getUint32(0);
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, headerLen))) as M;
