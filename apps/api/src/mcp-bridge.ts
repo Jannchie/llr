@@ -88,7 +88,7 @@ export class BrowserBridge extends EventEmitter {
     let renderer: Tab | undefined;
     for (const t of this.tabs.values()) if (t.role === "renderer") renderer = t;
     if (!renderer) return Promise.reject(new Error("The renderer is not running"));
-    return this.callTab(renderer, name, args, CALL_TIMEOUT_MS);
+    return this.callTab(renderer, name, args);
   }
 
   /** The page's answer to a call. False: no such call is waiting (timed out, or never was). */
@@ -109,14 +109,14 @@ export class BrowserBridge extends EventEmitter {
     return true;
   }
 
-  private callTab(tab: Tab, name: string, args: Record<string, unknown>, timeoutMs: number): Promise<McpToolResult & { blob?: Buffer }> {
+  private callTab(tab: Tab, name: string, args: Record<string, unknown>): Promise<McpToolResult & { blob?: Buffer }> {
     const callId = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.pending.has(callId)) return;
         this.settle(callId);
-        reject(new Error(`${name} did not finish within ${Math.round(timeoutMs / 1000)} s`));
-      }, timeoutMs);
+        reject(new Error(`${name} did not finish within ${CALL_TIMEOUT_MS / 1000} s`));
+      }, CALL_TIMEOUT_MS);
       const entry: Pending = {
         tab: tab.id, timer, reject,
         resolve: r => resolve(entry.blob ? { ...r, blob: entry.blob } : r),

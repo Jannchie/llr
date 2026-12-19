@@ -24,6 +24,12 @@ export function createEditSaver<S>(opts: {
   onConflict?: (id: string) => void;
 }) {
   const dirty = new Set<string>();
+  // Photos with a save in flight. Another save of one waits for it, staying
+  // dirty, and goes once it is back — read then, so a burst of marks while the
+  // server is slow sends the latest edit once rather than every one in turn,
+  // and each save is made on the revision the one before it left (catalog-api
+  // putEdit refuses one made on a revision since replaced).
+  const inflight = new Set<string>();
   // Photos whose last save did not land. Kept apart from `dirty` so that a
   // success elsewhere cannot make a pending failure look resolved.
   const unsaved = new Set<string>();
@@ -66,20 +72,31 @@ export function createEditSaver<S>(opts: {
 
   /** Send every dirty edit. Failures stay dirty and are retried on a timer. */
   function flush(): void {
-    const ids = [...dirty];
-    dirty.clear();
+    const ids = [...dirty].filter(id => !inflight.has(id));
     for (const id of ids) {
+      dirty.delete(id);
       const edit = opts.edit(id);
       if (!edit) { unsaved.delete(id); continue; }
+      inflight.add(id);
       save(id, edit).then(
         () => { if (!dirty.has(id)) unsaved.delete(id); settle(); },
         (error: unknown) => {
-          // The photo is gone from the library: there is nothing left to save to.
-          if (statusOf(error) === 404) { unsaved.delete(id); settle(); return; }
-          if (statusOf(error) === 409) { unsaved.delete(id); settle(); opts.onConflict?.(id); return; }
+          const status = statusOf(error);
+          // 404: the photo is gone from the library, there is nothing left to
+          // save to. 409: the stored edit moved on; the caller takes it.
+          if (status === 404 || status === 409) {
+            unsaved.delete(id);
+            settle();
+            if (status === 409) opts.onConflict?.(id);
+            return;
+          }
           failed(id, error);
         },
-      );
+      ).finally(() => {
+        inflight.delete(id);
+        // Marked again while this was out; a failure waits for its retry timer.
+        if (dirty.has(id) && !unsaved.has(id)) flush();
+      });
     }
     if (!ids.length) settle();
   }

@@ -509,7 +509,7 @@ export class Catalog {
    * cannot silently undo a change it never saw. Without `base` it writes
    * regardless (an import of edits from elsewhere).
    */
-  putEdit(photoId: string, edit: Omit<EditRecord, "updatedAt">, updatedAt = Date.now(), base?: number): number {
+  putEdit(photoId: string, edit: Omit<EditRecord, "updatedAt">, { base, updatedAt = Date.now() }: { base?: number; updatedAt?: number } = {}): number {
     if (!this.getPhoto(photoId)) throw new CatalogError(404, "Unknown photo");
     const current = this.editRevision(photoId);
     if (base !== undefined && base !== current) throw new CatalogError(409, "The edit changed since it was read");

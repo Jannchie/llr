@@ -133,25 +133,10 @@ export function useCatalog<S, V>(opts: {
   // changed it meanwhile), and this tab then takes the stored edit instead of
   // writing over a change it never saw.
   const revisions = new Map<string, number>();
-  // One save per photo at a time: a second sent while the first is in flight
-  // would name the revision the first is replacing and be refused as stale.
-  const saving = new Map<string, Promise<void>>();
-  function putEdit(id: string, e: PersistedEdit<S>, init?: { keepalive?: boolean }): Promise<void> {
-    const send = async () => { revisions.set(id, await api.putEdit(id, e, revisions.get(id) ?? 0, init)); };
-    // The tab is closing: there is no waiting for anything.
-    if (init?.keepalive) return send();
-    const run = (saving.get(id) ?? Promise.resolve()).catch(() => {}).then(send);
-    saving.set(id, run);
-    void run.finally(() => { if (saving.get(id) === run) saving.delete(id); }).catch(() => {});
-    return run;
-  }
   const saver = createEditSaver<S>({
     edit: id => edits.get(id),
-    put: putEdit,
-    onConflict: id => {
-      if (id === activeId.value) errorMessage.value = t("error.editConflict");
-      void adoptServerEdit(id).catch(fail);
-    },
+    put: async (id, e, init) => { revisions.set(id, await api.putEdit(id, e, revisions.get(id) ?? 0, init)); },
+    onConflict: id => { void adoptServerEdit(id, true).catch(fail); },
   });
   /** `id`'s stored edit, and the revision saves of it are made on. */
   async function fetchEdit(id: string): Promise<PersistedEdit<S> | null> {
@@ -278,19 +263,21 @@ export function useCatalog<S, V>(opts: {
   }
 
   /** The server changed `id`'s edit: take it as it now stands, live if it is the open photo. */
-  async function adoptServerEdit(id: string): Promise<void> {
+  async function adoptServerEdit(id: string, conflict = false): Promise<void> {
     // Not open and never loaded here: it is read when it is next needed.
     if (id !== activeId.value && !edits.has(id)) return;
     const e = await fetchEdit(id);
     edits.set(id, e);
     if (id !== activeId.value || pendingActivation) return;
-    // A change made here and not yet saved gives way to the stored edit, the
-    // same as a save refused as stale would: say so, rather than let it vanish.
+    // A change made here and not yet saved gives way to the stored edit, as
+    // one whose save was refused as stale (`conflict`) does: say so, rather
+    // than let it vanish.
     if (persistTimer) {
       clearTimeout(persistTimer);
       persistTimer = 0;
-      errorMessage.value = t("error.editConflict");
+      conflict = true;
     }
+    if (conflict) errorMessage.value = t("error.editConflict");
     opts.adoptEdit(e);
   }
 

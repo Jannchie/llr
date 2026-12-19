@@ -120,6 +120,35 @@ describe("createEditSaver", () => {
     expect(state.calls).toBe(1);
   });
 
+  it("sends one photo's saves one at a time, the latest once the one in flight is back", async () => {
+    const sent: number[] = [];
+    let release: () => void = () => {};
+    const edits = new Map<string, PersistedEdit<Snap>>();
+    const saver = createEditSaver<Snap>({
+      edit: id => edits.get(id),
+      put: (_id, e) => {
+        sent.push(e.snapshot.exposure);
+        return new Promise<void>(resolve => { release = resolve; });
+      },
+    });
+    edits.set("p", edit(1));
+    saver.mark("p");
+    saver.flush();
+    for (const n of [2, 3]) {
+      edits.set("p", edit(n));
+      saver.mark("p");
+      saver.flush();
+    }
+    await settle();
+    expect(sent).toHaveLength(1);
+    release();
+    await settle();
+    expect(sent).toEqual([1, 3]);
+    release();
+    await settle();
+    expect(sent).toHaveLength(2);
+  });
+
   it("hands a stale save (409) to the caller instead of retrying it", async () => {
     const { saver, edits, state } = harness();
     edits.set("p", edit(1));

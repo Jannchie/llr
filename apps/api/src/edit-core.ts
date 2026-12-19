@@ -7,7 +7,7 @@
 // reports, and telling the open tabs.
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import type { Catalog, PhotoRow } from "./catalog.js";
+import { CatalogError, type Catalog, type PhotoRow } from "./catalog.js";
 
 /** A snapshot as editCore reads and writes it; opaque here. */
 export type Snapshot = Record<string, unknown> & { masks?: { id: string }[]; profile?: string; dcp?: string };
@@ -172,9 +172,9 @@ export class EditService {
         const { result, edit } = await run({ c, e, current, same });
         if (!edit) return result;
         try {
-          this.catalog.putEdit(photo.id, c.packEdit(c.trimEdit(edit)) as never, Date.now(), revision);
+          this.catalog.putEdit(photo.id, c.packEdit(c.trimEdit(edit)) as never, { base: revision });
         } catch (error) {
-          if ((error as { status?: number }).status === 409 && attempt < 5) continue;
+          if (error instanceof CatalogError && error.status === 409 && attempt < 5) continue;
           throw error;
         }
         this.baselines.set(photo.id, { first: this.baselines.get(photo.id)?.first ?? current, previous: current });

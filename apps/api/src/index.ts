@@ -524,8 +524,8 @@ async function routeCatalog(pathname: string, method: string, request: IncomingM
     const body = await readJson<{ snapshot?: unknown; history?: unknown; historyIndex?: unknown; liquify?: unknown; baseRevision?: unknown }>(request);
     // `baseRevision`: the revision the edit was made on (catalog.putEdit); a
     // stale one is a 409, and the client takes the stored edit instead.
-    const base = typeof body.baseRevision === "number" && Number.isInteger(body.baseRevision) && body.baseRevision >= 0 ? body.baseRevision : undefined;
-    sendJson(response, { ok: true, revision: catalog.putEdit(editId, validateEdit(body), Date.now(), base) });
+    const base = Number.isInteger(body.baseRevision) && (body.baseRevision as number) >= 0 ? body.baseRevision as number : undefined;
+    sendJson(response, { ok: true, revision: catalog.putEdit(editId, validateEdit(body), { base }) });
     return;
   }
 
