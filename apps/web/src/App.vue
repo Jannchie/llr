@@ -62,12 +62,13 @@ import { finishedJpeg, renderPlan, useExport, type ExportFile, type ExportPlan }
 import { useMcpBridge, type BridgeHandler } from "./composables/useMcpBridge";
 import {
   DRO_MAX, HSL_RANGES, LOOK_TWEAK_ORDER, MASK_ADJUST_SLIDERS, MASK_OPS, MASK_TYPES, REGION_SCHEMA, SET_EDIT_SCHEMA,
-  SLIDER_DEFAULTS, ZERO_LOOK, assistantEditOf, deg, describeSnapshot, diffEdit, effectiveRecipeOf, groups, newMaskId, num, numOr, rad,
+  SLIDER_DEFAULTS, ZERO_LOOK, assistantEditOf, deg, describeSnapshot, diffEdit, effectiveRecipeOf, groups, maskAt, newMaskId, num, numOr, rad,
   type AssistantFrame, type EditTab, type MaskSliderKey, type SliderGroup,
 } from "./editCore";
+import { getRecipes, putRecipes } from "./catalog-api";
 import { useAssistant, modelKey, THINKING_LEVELS, type AssistantTool, type ToolContent, type TurnUsage } from "./composables/useAssistant";
 import { binImageThrough, binRgba, measureHint, measureHistogram, measurePixels } from "./rendering/histogram";
-import { parseRegion, regionPixels, samplePoints, type PointSample, type Region } from "./assistantRegion";
+import { SAMPLE_MAX_POINTS, parsePoints, parseRegion, regionPixels, samplePoints, type PointSample, type Region } from "./assistantRegion";
 import ModelSettings from "./components/ModelSettings.vue";
 import AssistantMessage from "./components/AssistantMessage.vue";
 import ChatIcon, { type ChatIconName } from "./components/ChatIcon.vue";
@@ -1139,11 +1140,14 @@ const revertableSteps = computed(() => new Set(history.value.flatMap((_, i) => (
 type ImageEdit = PersistedEdit<Snapshot>;
 
 // Push a stored edit (null = defaults) into the live reactive state.
-// Does not decode/draw — the library pairs this with loadSource().
-function applyStoredEdit(e: ImageEdit | null): void {
-  previewDirty = e != null && !activeSource.value?.previewUrl;
+// Does not decode/draw — the library pairs this with loadSource(). `changed`:
+// the open photo's edit was changed on the server (over MCP), so there is no
+// loadSource to come: what the edit's profile needs is decoded here, and the
+// frame re-rendered, as an undo does.
+function applyStoredEdit(e: ImageEdit | null, changed = false): void {
+  if (!changed) previewDirty = e != null && !activeSource.value?.previewUrl;
   isRestoring = true;
-  suppressDcpReload = true;
+  suppressDcpReload = !changed;
   if (e) {
     setEditState(e.snapshot);
     history.value = e.history.map(s => ({ ...s }));
@@ -1154,6 +1158,7 @@ function applyStoredEdit(e: ImageEdit | null): void {
     historyIndex.value = 0;
   }
   pendingDirty.value = false;
+  if (changed) scheduleCropRender();
   nextTick(() => { isRestoring = false; suppressDcpReload = false; });
 }
 
@@ -1172,7 +1177,7 @@ const {
   errorMessage, cropMode,
   captureEdit: () => ({ snapshot: captureSnapshot(), history: history.value.slice(), historyIndex: historyIndex.value }),
   loadEdit: (e) => applyStoredEdit(e),
-  adoptEdit: (e) => adoptServerEdit_(e),
+  adoptEdit: (e) => applyStoredEdit(e, true),
   loadPixels: (id, o) => loadSource(id, o),
   flushPendingHistory: () => flushPendingHistory(),
   // A pending denoise reload belongs to the outgoing image; firing it after the
@@ -2941,7 +2946,6 @@ async function measureFrame(region: Region | null): Promise<unknown> {
 // The frame the `sample` tool reads its points off: large enough that a point
 // lands on what the model saw there, small enough to read back at once.
 const SAMPLE_EDGE = 1024;
-const SAMPLE_MAX_POINTS = 16;
 
 // set_edit on the open photo: the new snapshot goes into the live state, and
 // the call returns once whatever re-decode it set off has landed.
@@ -2995,8 +2999,8 @@ const assistantTools: Record<string, AssistantTool> = {
     run: async (args, scope) => {
       const t = targetOf(scope);
       const s = await editOf(t);
-      if (!s.masks.length) throw new Error("no masks");
-      const g = s.masks[Math.trunc(numOr(args?.index, s.masks.length - 1, 0, s.masks.length - 1))];
+      const g = maskAt(s, args?.index);
+      if (!g) throw new Error("no masks");
       const region = parseRegion(args?.region);
       return imageContent(sideBySide(targetFrame(t, null, 512, { region }), targetFrame(t, null, 512, { matte: g.id, region }), ["photo", "mask"]));
     },
@@ -3025,11 +3029,7 @@ const assistantTools: Record<string, AssistantTool> = {
     },
     run: async (args, scope) => {
       const t = targetOf(scope);
-      const points = (Array.isArray(args?.points) ? args.points as unknown[] : [])
-        .filter((p): p is { x: number; y: number } => !!p && typeof p === "object"
-          && Number.isFinite((p as { x?: unknown }).x) && Number.isFinite((p as { y?: unknown }).y))
-        .slice(0, SAMPLE_MAX_POINTS);
-      if (!points.length) throw new Error("Give `points` as [{x, y}], fractions of the picture");
+      const points = parsePoints(args?.points);
       const { w, h, data } = t.live ? renderFrame(null, SAMPLE_EDGE).readFrame()
         : await blobPixels(await renderSnapshot(t.id, await editOf(t), SAMPLE_EDGE));
       return textContent({ points: samplePoints(data, w, h, points, numOr(args?.radius, 0.01, 0, 0.1)) });
@@ -3248,11 +3248,7 @@ const rendererHandlers: Record<string, BridgeHandler> = {
     return textContent(region ? { region, ...(m as object) } : m);
   },
   render_sample: async a => {
-    const points = (Array.isArray(a.points) ? a.points as unknown[] : [])
-      .filter((p): p is { x: number; y: number } => !!p && typeof p === "object"
-        && Number.isFinite((p as { x?: unknown }).x) && Number.isFinite((p as { y?: unknown }).y))
-      .slice(0, SAMPLE_MAX_POINTS);
-    if (!points.length) throw new Error("Give `points` as [{x, y}], fractions of the picture");
+    const points = parsePoints(a.points);
     const { w, h, data } = await blobPixels(await renderSnapshot(mcpPhoto(a.photo), mcpSnapshot(a.snapshot), SAMPLE_EDGE));
     return textContent({ points: samplePoints(data, w, h, points, numOr(a.radius, 0.01, 0, 0.1)) });
   },
@@ -3269,19 +3265,6 @@ const rendererHandlers: Record<string, BridgeHandler> = {
     return { content: textContent({ bytes: blob.size }), blob };
   },
 };
-
-// The open photo's edit, changed on the server: shown as it now stands, with
-// its history, without moving the view (an undo/redo is applied the same way).
-function adoptServerEdit_(e: ImageEdit | null): void {
-  if (!e) return;
-  isRestoring = true;
-  setEditState(e.snapshot);
-  history.value = e.history.map(s => ({ ...s }));
-  historyIndex.value = Math.min(Math.max(0, e.historyIndex), history.value.length - 1);
-  pendingDirty.value = false;
-  scheduleCropRender();
-  nextTick(() => { isRestoring = false; });
-}
 
 useMcpBridge(RENDERER ? { role: "renderer", handlers: rendererHandlers } : {
   role: "user",
@@ -3443,24 +3426,21 @@ function toolDetail(entry: { name: string; result?: ToolContent[] }): { image?: 
 // on the server) is handed over once.
 const savedRecipes = ref<SavedRecipe[]>(loadSavedRecipes());
 async function loadServerRecipes(): Promise<void> {
-  const res = await fetch(`${API}/recipes`).catch(() => null);
-  const list = res?.ok ? ((await res.json()) as { recipes?: SavedRecipe[] }).recipes : undefined;
+  const list = await getRecipes().catch(() => null);
   if (!list) return;
-  if (!list.length && savedRecipes.value.length && !localStorage.getItem(RECIPES_ADOPTED)) {
-    localStorage.setItem(RECIPES_ADOPTED, "1");
+  const handOver = !list.length && savedRecipes.value.length > 0 && !localStorage.getItem(RECIPES_ADOPTED);
+  localStorage.setItem(RECIPES_ADOPTED, "1");
+  if (handOver) {
     storeRecipes(savedRecipes.value);
     return;
   }
-  localStorage.setItem(RECIPES_ADOPTED, "1");
   savedRecipes.value = list;
   storeSavedRecipes(list);
 }
 const RECIPES_ADOPTED = "llr.recipes.onServer";
 function storeRecipes(list: SavedRecipe[]): void {
   storeSavedRecipes(list);
-  void fetch(`${API}/recipes`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ recipes: list }) })
-    .then(r => { if (!r.ok) throw new Error(`${r.status}`); })
-    .catch(err => { errorMessage.value = err instanceof Error ? err.message : String(err); });
+  putRecipes(list).catch(err => { errorMessage.value = err instanceof Error ? err.message : String(err); });
 }
 if (!RENDERER) void loadServerRecipes();
 const recipeName = ref("");
@@ -3589,7 +3569,7 @@ const OFFSCREEN_EDGE = 2048;
 async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number, { matte, region }: FrameView = {}): Promise<Blob> {
   // The MCP renderer looks at the same photo again and again (view, compare's
   // two sides, measure, the preview after an edit): its decodes are kept.
-  const plan = { ...await offscreenPlan(id, settings, matte), decode: { halfSize: true, maxSize: OFFSCREEN_EDGE, purpose: RENDERER ? "preview" as const : "export" as const } };
+  const plan = { ...await offscreenPlan(id, settings, matte), decode: { halfSize: true, maxSize: OFFSCREEN_EDGE, cache: RENDERER } };
   return (await renderPlan(plan, { maxEdge, quality: 0.85, window: region })).blob;
 }
 

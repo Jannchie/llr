@@ -29,6 +29,19 @@ export function parseRegion(arg: unknown): Region | null {
   return { x: clamp(x as number, 0, 1 - rw), y: clamp(y as number, 0, 1 - rh), w: rw, h: rh };
 }
 
+/** The most points one `sample` call reads. */
+export const SAMPLE_MAX_POINTS = 16;
+
+/** The `points` argument of a `sample` call: the [{x, y}] that are numbers, at most SAMPLE_MAX_POINTS. Throws for none. */
+export function parsePoints(arg: unknown): { x: number; y: number }[] {
+  const points = (Array.isArray(arg) ? arg as unknown[] : [])
+    .filter((p): p is { x: number; y: number } => !!p && typeof p === "object"
+      && Number.isFinite((p as { x?: unknown }).x) && Number.isFinite((p as { y?: unknown }).y))
+    .slice(0, SAMPLE_MAX_POINTS);
+  if (!points.length) throw new Error("Give `points` as [{x, y}], fractions of the picture");
+  return points;
+}
+
 /** `r` in the pixels of a `width` x `height` frame: whole pixels, never empty, never outside. */
 export function regionPixels(r: Region, width: number, height: number): ViewWindow {
   const x = clamp(Math.floor(r.x * width), 0, Math.max(0, width - 1));

@@ -9,7 +9,7 @@ const endpoint = `${(process.env.LLR_API_URL ?? "http://127.0.0.1:41190").replac
 
 const write = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
-// One at a time, in order: the tools act on one photo in one tab.
+// One at a time, in order: each answer goes out in the order its request came in.
 let queue: Promise<void> = Promise.resolve();
 createInterface({ input: process.stdin }).on("line", line => {
   if (!line.trim()) return;

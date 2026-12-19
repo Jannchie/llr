@@ -13,6 +13,7 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 
 import { createBudget, limitsFromEnv } from "./agent-budget.js";
 import { FileCredentialStore } from "./credentials.js";
+import { openSse } from "./sse.js";
 
 // Every built-in provider, its model catalog and its auth: a key saved from
 // the browser (credentials.ts), else the provider's usual env var
@@ -210,7 +211,7 @@ export async function handleAgentPrompt(body: PromptBody, response: ServerRespon
     promptPatch.push({ role: "system", content: `Updated instructions (they replace the earlier ones):\n${body.systemPrompt}`, timestamp: Date.now() } as AgentMessage);
     s.prompt = body.systemPrompt;
   }
-  response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
+  const { send } = openSse(response);
 
   // The prompt tells the model to look at every edit before answering; this
   // is the backstop for a model that edits and declares success anyway. Once
@@ -224,7 +225,6 @@ export async function handleAgentPrompt(body: PromptBody, response: ServerRespon
   const limits = limitsFromEnv(process.env);
   const budget = createBudget(limits);
   let overBudget = false;
-  const send = (data: unknown) => { if (!response.writableEnded) response.write(`data: ${JSON.stringify(data)}\n\n`); };
   const unsubscribe = s.agent.subscribe(event => {
     if (event.type === "tool_execution_start") {
       const role = roles.get(event.toolName);
@@ -250,9 +250,8 @@ export async function handleAgentPrompt(body: PromptBody, response: ServerRespon
       }
     }
   });
-  // A comment line every so often: a model that thinks for minutes without
+  // openSse's heartbeat matters here: a model that thinks for minutes without
   // streaming sends nothing, and the server drops a socket idle for five.
-  const heartbeat = setInterval(() => { if (!response.writableEnded) response.write(": ping\n\n"); }, 15_000);
   // The browser walked away mid-run: nothing will ever answer the pending tool
   // calls, so fail them and stop the loop instead of pinning the session.
   const onClose = () => {
@@ -268,7 +267,6 @@ export async function handleAgentPrompt(body: PromptBody, response: ServerRespon
       await s.agent.prompt(body.text, body.images);
     }
   } finally {
-    clearInterval(heartbeat);
     unsubscribe();
     response.off("close", onClose);
     s.lastUsed = Date.now();

@@ -469,6 +469,14 @@ export class Catalog {
 
   // ── Edits ──
 
+  /** Which of `ids` have an edit stored, without reading the edits. */
+  editedIds(ids: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    const stmt = this.db.prepare("SELECT 1 FROM edits WHERE photo_id = ?");
+    for (const id of ids) if (stmt.get(id)) out.add(id);
+    return out;
+  }
+
   getEdit(photoId: string): EditRecord | null {
     const row = this.db.prepare("SELECT snapshot, history, history_index, liquify, updated_at FROM edits WHERE photo_id = ?").get(photoId) as Row | undefined;
     if (!row) return null;

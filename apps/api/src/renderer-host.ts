@@ -31,6 +31,12 @@ export class RendererHost {
     await this.starting;
   }
 
+  /** Run `name` in the renderer, starting it first if it is not up. */
+  async call(name: string, args: Record<string, unknown>) {
+    await this.ensure();
+    return this.bridge.call(name, args);
+  }
+
   running(): boolean {
     return this.bridge.hasRenderer();
   }

@@ -89,10 +89,11 @@ describe("edits changed on the server", () => {
   it("keeps the saved recipes in the catalog", async () => {
     const c = await service.core();
     const s = c.assistantEditOf(c.normalizeSnapshot(c.defaultSnapshot()), { sliders: { contrast: 30 } }, (await service.read(photo)).frame);
-    service.setRecipes([{ name: "punch", data: c.extractRecipe(s) }, { name: "", data: c.extractRecipe(s) }]);
-    expect(service.recipes().map(r => r.name)).toEqual(["punch"]);
+    await service.setRecipes([{ name: "punch", data: c.extractRecipe(s) }, { name: "", data: c.extractRecipe(s) }, { name: "junk", data: 1 }]);
+    const saved = await service.recipes();
+    expect(saved.map(r => r.name)).toEqual(["punch"]);
     expect(events).toContain("recipes");
-    const applied = c.normalizeSnapshot(c.applyRecipe(c.normalizeSnapshot(c.defaultSnapshot()), service.recipes()[0].data));
+    const applied = c.normalizeSnapshot(c.applyRecipe(c.normalizeSnapshot(c.defaultSnapshot()), saved[0].data));
     expect((applied.recipe as { contrast: number }).contrast).toBe(30);
   });
 });

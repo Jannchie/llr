@@ -11,7 +11,7 @@ import { ROOT_FOLDER_ID } from "./catalog.js";
 import type { EditCore, EditService } from "./edit-core.js";
 import type { BrowserBridge } from "./mcp-bridge.js";
 import { McpUnknownTool, textResult, type McpHost, type McpToolResult, type McpToolSpec } from "./mcp.js";
-import { isValidSourceId, normalizeFolderName, normalizePhotoName } from "./protocol.js";
+import { isValidSourceId, normalizeFolderName, normalizePhotoName, pickExtension } from "./protocol.js";
 import type { RendererHost } from "./renderer-host.js";
 
 export type McpContext = {
@@ -35,9 +35,10 @@ const IDS_LIMIT = 5000;
 const VIEW_EDGE = 768;
 const PAIR_EDGE = 512;
 const PREVIEW_EDGE = 1024;
-// An edit settles this long before its preview is rendered, so a run of
-// set_edits renders once.
-const PREVIEW_SETTLE_MS = 1500;
+// An edit settles this long before its preview is rendered: an agent's turn
+// between two set_edits takes seconds, and the preview should not queue in
+// the renderer ahead of the compare that usually follows.
+const PREVIEW_SETTLE_MS = 8000;
 // Export defaults: the app's own (full size, quality 100, sRGB, EXIF kept).
 const EXPORT_DEFAULTS = { longEdge: 0, quality: 100, wideGamut: false, stripPrivate: false };
 
@@ -233,46 +234,39 @@ function summarize(p: PhotoRow, edited: boolean) {
   };
 }
 
-class ToolError extends Error {}
-
 export function createMcpHost(ctx: McpContext): McpHost {
   const { catalog, bridge, edits, renderer } = ctx;
   const catalogChanged = (removed: string[] = []) => bridge.broadcast({ type: "catalog", ...(removed.length ? { removed } : {}) });
 
   const photoById = (v: unknown): PhotoRow => {
-    if (typeof v !== "string" || !isValidSourceId(v)) throw new ToolError("Expected a photo id (list_photos gives them)");
+    if (typeof v !== "string" || !isValidSourceId(v)) throw new Error("Expected a photo id (list_photos gives them)");
     const p = catalog.getPhoto(v);
-    if (!p) throw new ToolError(`Unknown photo: ${v}`);
+    if (!p) throw new Error(`Unknown photo: ${v}`);
     return p;
   };
   // `photo`, or the one open in the app.
   const target = (v: unknown): PhotoRow => {
     if (v !== undefined && v !== null && v !== "") return photoById(v);
     const open = bridge.openPhoto();
-    if (!open) throw new ToolError("Pass `photo`: an id from list_photos (no LLR tab has a photo open to default to)");
+    if (!open) throw new Error("Pass `photo`: an id from list_photos (no LLR tab has a photo open to default to)");
     return photoById(open);
   };
   const folderArg = (v: unknown, fallback?: number): FolderRow => {
     const id = v === undefined && fallback !== undefined ? fallback : v;
-    if (typeof id !== "number" || !Number.isInteger(id)) throw new ToolError("Expected a folder id (list_folders gives them)");
+    if (typeof id !== "number" || !Number.isInteger(id)) throw new Error("Expected a folder id (list_folders gives them)");
     const f = catalog.getFolder(id);
-    if (!f) throw new ToolError(`Unknown folder: ${id}`);
+    if (!f) throw new Error(`Unknown folder: ${id}`);
     return f;
   };
   const idsArg = (v: unknown): string[] => {
     if (!Array.isArray(v) || !v.length || v.length > IDS_LIMIT || !v.every(id => typeof id === "string" && isValidSourceId(id))) {
-      throw new ToolError("Expected `ids`: an array of photo ids");
+      throw new Error("Expected `ids`: an array of photo ids");
     }
     return v as string[];
   };
-  const hasEdit = (id: string) => catalog.getEdit(id) !== null;
 
-  // ── The renderer ──
-  const render = async (name: string, args: Record<string, unknown>) => {
-    await renderer.ensure();
-    return bridge.call(name, args);
-  };
-  const snapshotOf = async (p: PhotoRow) => (await edits.read(p)).snapshot;
+  const render = (name: string, args: Record<string, unknown>) => renderer.call(name, args);
+  const snapshotOf = (p: PhotoRow) => edits.snapshot(p);
 
   // A changed edit's stored preview (the grid's and filmstrip's thumbnail),
   // re-rendered once the edit holds still.
@@ -293,8 +287,9 @@ export function createMcpHost(ctx: McpContext): McpHost {
     }, PREVIEW_SETTLE_MS));
   };
   const changes = (r: { changed: Record<string, unknown> }, photo: PhotoRow) => {
-    if (Object.keys(r.changed).length) schedulePreview(photo.id);
-    return textResult(Object.keys(r.changed).length ? { photo: photo.id, changed: r.changed } : { photo: photo.id, changed: {}, note: "nothing changed" });
+    const any = Object.keys(r.changed).length > 0;
+    if (any) schedulePreview(photo.id);
+    return textResult({ photo: photo.id, changed: r.changed, ...(any ? {} : { note: "nothing changed" }) });
   };
 
   // A saved recipe or another photo's edit, cut to `sections`.
@@ -304,22 +299,29 @@ export function createMcpHost(ctx: McpContext): McpHost {
       return { name: p.name, recipe: c.extractRecipe(await snapshotOf(p), sections) };
     }
     if (typeof args.recipe === "string" && args.recipe) {
-      const saved = edits.recipes().find(r => r.name === args.recipe);
-      if (!saved) throw new ToolError(`Unknown recipe: ${args.recipe} (list_recipes gives them)`);
+      const saved = (await edits.recipes()).find(r => r.name === args.recipe);
+      if (!saved) throw new Error(`Unknown recipe: ${args.recipe} (list_recipes gives them)`);
       const on = new Set(sections);
       return { name: saved.name, recipe: c.extractRecipe(c.applyRecipe(c.defaultSnapshot(), saved.data), saved.data.sections.filter(s => on.has(s))) };
     }
-    throw new ToolError("Name a `source` photo id or a saved `recipe`");
+    throw new Error("Name a `source` photo id or a saved `recipe`");
   };
   const sectionsArg = (v: unknown, c: EditCore): readonly string[] =>
     Array.isArray(v) ? c.RECIPE_SECTIONS.filter(s => v.includes(s)) : c.DEFAULT_SECTIONS;
+
+  const stepTool = async (args: Record<string, unknown>, sign: 1 | -1, verb: string) => {
+    const p = target(args.photo);
+    const r = await edits.step(p, sign * stepsArg(args.steps));
+    if (r.steps) schedulePreview(p.id);
+    return textResult({ photo: p.id, steps: r.steps, changed: r.changed, ...(r.steps ? {} : { note: `nothing to ${verb}` }) });
+  };
 
   const run: Record<string, (args: Record<string, unknown>) => Promise<McpToolResult>> = {
     async get_status() {
       const folders = catalog.tree();
       return textResult({
         version: ctx.version,
-        library: { folders: folders.length, photos: folders.reduce((n, f) => n + f.count, 0), recipes: edits.recipes().length },
+        library: { folders: folders.length, photos: folders.reduce((n, f) => n + f.count, 0), recipes: (await edits.recipes()).length },
         renderer: renderer.running() ? "running" : "stopped (starts on the first call that renders)",
         app: { openTabs: bridge.userTabs(), openPhoto: bridge.openPhoto() },
       });
@@ -329,7 +331,7 @@ export function createMcpHost(ctx: McpContext): McpHost {
     },
     async create_folder(args) {
       const name = normalizeFolderName(args.name);
-      if (!name) throw new ToolError("Invalid folder name");
+      if (!name) throw new Error("Invalid folder name");
       const parent = folderArg(args.parentId, ROOT_FOLDER_ID);
       const folder = catalog.createFolder(parent.id, name, { existingOk: args.existingOk === true });
       catalogChanged();
@@ -339,7 +341,7 @@ export function createMcpHost(ctx: McpContext): McpHost {
       const folder = folderArg(args.id);
       if (args.name !== undefined) {
         const name = normalizeFolderName(args.name);
-        if (!name) throw new ToolError("Invalid folder name");
+        if (!name) throw new Error("Invalid folder name");
         catalog.renameFolder(folder.id, name);
       }
       if (args.parentId !== undefined) catalog.moveFolder(folder.id, folderArg(args.parentId).id);
@@ -358,25 +360,27 @@ export function createMcpHost(ctx: McpContext): McpHost {
       const all = catalog.listPhotos(folder.id);
       const offset = typeof args.offset === "number" ? Math.max(0, Math.trunc(args.offset)) : 0;
       const limit = typeof args.limit === "number" ? Math.max(1, Math.trunc(args.limit)) : 500;
-      const page: PhotoSummary[] = all.slice(offset, offset + limit).map(p => summarize(p, hasEdit(p.id)));
+      const slice = all.slice(offset, offset + limit);
+      const edited = catalog.editedIds(slice.map(p => p.id));
+      const page: PhotoSummary[] = slice.map(p => summarize(p, edited.has(p.id)));
       return textResult({ folder: { id: folder.id, name: folder.name }, total: all.length, photos: page, ...(offset + limit < all.length ? { more: all.length - offset - limit } : {}) });
     },
     async get_photo(args) {
       const p = photoById(args.id);
-      return textResult({ ...summarize(p, hasEdit(p.id)), folderId: p.folderId, size: p.size, imported: new Date(p.importedAt).toISOString() });
+      return textResult({ ...summarize(p, catalog.editedIds([p.id]).has(p.id)), folderId: p.folderId, size: p.size, imported: new Date(p.importedAt).toISOString() });
     },
     async get_preview(args) {
       const p = photoById(args.id);
       const kind = args.kind === "thumb" || args.kind === "embedded" ? args.kind : "edited";
       const file = kind === "edited" && !p.previewAt ? "embedded" : kind;
       const data = await readFile(resolve(ctx.sessionDirFor(p.id), `${file}.jpg`)).catch(() => null);
-      if (!data) throw new ToolError(`This photo has no ${file} preview`);
+      if (!data) throw new Error(`This photo has no ${file} preview`);
       return { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/jpeg" }] };
     },
     async rename_photo(args) {
       const p = photoById(args.id);
       const name = normalizePhotoName(args.name, p.ext);
-      if (!name) throw new ToolError("Invalid photo name");
+      if (!name) throw new Error("Invalid photo name");
       const renamed = catalog.renamePhoto(p.id, name);
       catalogChanged();
       return textResult({ id: renamed.id, name: renamed.name });
@@ -396,7 +400,7 @@ export function createMcpHost(ctx: McpContext): McpHost {
     },
     async import_photos(args) {
       const paths = args.paths;
-      if (!Array.isArray(paths) || !paths.length || !paths.every(p => typeof p === "string")) throw new ToolError("Expected `paths`: absolute file or folder paths");
+      if (!Array.isArray(paths) || !paths.length || !paths.every(p => typeof p === "string")) throw new Error("Expected `paths`: absolute file or folder paths");
       const folder = folderArg(args.folderId, ROOT_FOLDER_ID);
       const files: string[] = [];
       const failed: { path: string; error: string }[] = [];
@@ -406,12 +410,11 @@ export function createMcpHost(ctx: McpContext): McpHost {
         if (!st) { failed.push({ path: p, error: "not found" }); continue; }
         if (st.isDirectory()) {
           const entries = await readdir(p, { withFileTypes: true });
-          files.push(...entries.filter(e => e.isFile() && ctx.supportedExtensions.has(extname(e.name).toLowerCase())).map(e => join(p, e.name)).sort());
+          files.push(...entries.filter(e => e.isFile() && ctx.supportedExtensions.has(pickExtension(e.name))).map(e => join(p, e.name)).sort());
         } else files.push(p);
       }
       const imported: PhotoSummary[] = [];
       for (const file of files) {
-        if (!ctx.supportedExtensions.has(extname(file).toLowerCase())) { failed.push({ path: file, error: "unsupported file type" }); continue; }
         try {
           imported.push(summarize(await ctx.importFile(file, folder.id), false));
         } catch (error) {
@@ -441,7 +444,7 @@ export function createMcpHost(ctx: McpContext): McpHost {
       const c = await edits.core();
       const snapshot = await snapshotOf(p);
       const mask = c.maskAt(snapshot, args.index);
-      if (!mask) throw new ToolError("This photo's edit has no masks");
+      if (!mask) throw new Error("This photo's edit has no masks");
       return render("render_pair", {
         photo: p.id, maxEdge: PAIR_EDGE, region: args.region,
         left: { snapshot }, right: { snapshot, matte: mask.id }, labels: ["photo", "mask"],
@@ -467,20 +470,10 @@ export function createMcpHost(ctx: McpContext): McpHost {
       const { photo: _photo, ...rest } = args;
       return changes(await edits.mutate(p, (s, f, c) => c.assistantEditOf(s, rest, f)), p);
     },
-    async undo(args) {
-      const p = target(args.photo);
-      const r = await edits.step(p, -stepsArg(args.steps));
-      if (r.steps) schedulePreview(p.id);
-      return textResult({ photo: p.id, steps: r.steps, changed: r.changed, ...(r.steps ? {} : { note: "nothing to undo" }) });
-    },
-    async redo(args) {
-      const p = target(args.photo);
-      const r = await edits.step(p, stepsArg(args.steps));
-      if (r.steps) schedulePreview(p.id);
-      return textResult({ photo: p.id, steps: r.steps, changed: r.changed, ...(r.steps ? {} : { note: "nothing to redo" }) });
-    },
+    undo: args => stepTool(args, -1, "undo"),
+    redo: args => stepTool(args, 1, "redo"),
     async list_recipes() {
-      return textResult({ recipes: edits.recipes().map(r => ({ name: r.name, sections: r.data.sections })) });
+      return textResult({ recipes: (await edits.recipes()).map(r => ({ name: r.name, sections: r.data.sections })) });
     },
     async get_recipe(args) {
       const c = await edits.core();
@@ -496,23 +489,23 @@ export function createMcpHost(ctx: McpContext): McpHost {
       return changes(await edits.mutate(p, (s, _f, core) => core.applyRecipe(s, recipe)), p);
     },
     async save_recipe(args) {
-      if (typeof args.name !== "string" || !args.name.trim()) throw new ToolError("Expected `name`");
+      if (typeof args.name !== "string" || !args.name.trim()) throw new Error("Expected `name`");
       const name = args.name.trim().slice(0, 80);
       const p = target(args.photo);
       const c = await edits.core();
       const data = c.extractRecipe(await snapshotOf(p), sectionsArg(args.sections, c));
-      edits.setRecipes([...edits.recipes().filter(r => r.name !== name), { name, data }]);
+      await edits.setRecipes([...(await edits.recipes()).filter(r => r.name !== name), { name, data }]);
       return textResult({ saved: name, sections: data.sections });
     },
     async delete_recipe(args) {
-      const list = edits.recipes();
-      if (!list.some(r => r.name === args.name)) throw new ToolError(`Unknown recipe: ${String(args.name)}`);
-      edits.setRecipes(list.filter(r => r.name !== args.name));
+      const list = await edits.recipes();
+      if (!list.some(r => r.name === args.name)) throw new Error(`Unknown recipe: ${String(args.name)}`);
+      await edits.setRecipes(list.filter(r => r.name !== args.name));
       return textResult({ deleted: args.name });
     },
 
     async export_photo(args) {
-      if (typeof args.path !== "string" || !isAbsolute(args.path)) throw new ToolError("Expected `path`: an absolute file or folder path");
+      if (typeof args.path !== "string" || !isAbsolute(args.path)) throw new Error("Expected `path`: an absolute file or folder path");
       const p = target(args.photo);
       const file = {
         longEdge: Number.isFinite(args.longEdge) ? Math.max(0, Math.trunc(args.longEdge as number)) : EXPORT_DEFAULTS.longEdge,
@@ -521,7 +514,7 @@ export function createMcpHost(ctx: McpContext): McpHost {
         stripPrivate: typeof args.stripPrivate === "boolean" ? args.stripPrivate : EXPORT_DEFAULTS.stripPrivate,
       };
       const out = await render("render_export", { photo: p.id, snapshot: await snapshotOf(p), file });
-      if (!out.blob) throw new ToolError("The renderer did not send the file");
+      if (!out.blob) throw new Error("The renderer did not send the file");
       const targetPath = await outputPath(args.path, `${p.name.replace(/\.[^.]+$/, "")}.jpg`);
       await writeFile(targetPath, out.blob, { flag: "wx" });
       return textResult({ photo: p.id, written: targetPath, bytes: out.blob.length });
@@ -537,12 +530,8 @@ export function createMcpHost(ctx: McpContext): McpHost {
     async call(name, args) {
       const local = run[name];
       if (!local) throw new McpUnknownTool(name);
-      try {
-        return await local(args);
-      } catch (error) {
-        if (error instanceof ToolError) return { content: [{ type: "text", text: error.message }], isError: true };
-        throw error;
-      }
+      // A throw becomes the call's error result (mcp.ts).
+      return local(args);
     },
   };
 }

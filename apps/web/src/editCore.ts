@@ -172,8 +172,8 @@ export const DRO_MAX = 2;
 // key list is written once (as SLIDER_DEFAULTS is, and for the same reason).
 export const ZERO_LOOK = Object.fromEntries(LOOK_TWEAK_ORDER.map(key => [key, 0])) as LookTweaks;
 
-export const SLIDER_SPECS = groups.flatMap(g => g.items);
-export const GRADING_NAMES = { shadows: "sh", midtones: "md", highlights: "hl" } as const;
+const SLIDER_SPECS = groups.flatMap(g => g.items);
+const GRADING_NAMES = { shadows: "sh", midtones: "md", highlights: "hl" } as const;
 
 // What the assistant's tools need to know about a photo beyond its edit: the
 // frame its decode has and what its engine offers. Read off the live state
@@ -196,7 +196,7 @@ export type AssistantFrame = {
 
 
 // viewLens() for a snapshot of a photo that need not be open.
-export function frameLens(s: NormalizedSnapshot, f: AssistantFrame) {
+function frameLens(s: NormalizedSnapshot, f: AssistantFrame) {
   const r = effectiveRecipeOf(s.recipe, new Set(s.bypass));
   return lensWarp(f.lensCorr ? mixLensTable(f.lensCorr.distortion, (r.lensDistortion ?? 100) / 100) : undefined,
     f.lensCorr?.caR, f.lensCorr?.caB, f.srcW, f.srcH);
@@ -362,7 +362,7 @@ export const SET_EDIT_SCHEMA = {
   },
 };
 
-export function aspectKeyFor(spec: string): string | null {
+function aspectKeyFor(spec: string): string | null {
   if (spec === "free" || spec === "orig") return spec;
   const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(spec.trim());
   if (!m) return null;
@@ -547,5 +547,6 @@ export function maskAt(s: NormalizedSnapshot, index?: unknown): MaskGroup | null
 export { defaultSnapshot, normalizeSnapshot };
 
 // What the API needs beside the above, from the one file it loads.
-export { applyRecipe, extractRecipe, DEFAULT_SECTIONS, RECIPE_SECTIONS } from "./rendering/recipes";
-export { packEdit, trimEdit, unpackEdit } from "./edits";
+export { applyRecipe, extractRecipe, parseSavedRecipes, DEFAULT_SECTIONS, RECIPE_SECTIONS } from "./rendering/recipes";
+export { packEdit, pushStep, stepEdit, trimEdit, unpackEdit } from "./edits";
+export { sameSnapshot } from "./snapshot";

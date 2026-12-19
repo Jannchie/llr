@@ -5,6 +5,7 @@
 import { API } from "./api";
 import type { FolderRow } from "./catalogTree";
 import { packEdit, unpackEdit, type PersistedEdit, type StoredEdit } from "./edits";
+import { parseSavedRecipes, type SavedRecipe } from "./rendering/recipes";
 import type { Photo } from "./ui";
 
 export class ApiError extends Error {
@@ -118,4 +119,14 @@ export type LegacyPhoto = { id: string; name: string; size: number; edit?: Persi
 
 export async function adoptLegacy(photos: LegacyPhoto[]): Promise<{ adopted: string[]; missing: string[] }> {
   return request("/catalog/adopt", json("POST", { photos }));
+}
+
+// ── Saved recipes: the library's, shared with MCP clients ──
+
+export async function getRecipes(): Promise<SavedRecipe[]> {
+  return parseSavedRecipes((await request<{ recipes: unknown }>("/recipes")).recipes);
+}
+
+export async function putRecipes(list: SavedRecipe[]): Promise<void> {
+  await request("/recipes", json("PUT", { recipes: list }));
 }

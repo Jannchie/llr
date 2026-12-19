@@ -29,9 +29,13 @@ export type EditCore = {
   maskAt(s: Snapshot, index?: unknown): { id: string } | null;
   extractRecipe(s: Snapshot, sections?: readonly string[]): RecipeData;
   applyRecipe(s: Snapshot, r: RecipeData): Snapshot;
+  parseSavedRecipes(raw: unknown): SavedRecipe[];
   packEdit(e: PersistedEdit): { snapshot: unknown; history: unknown[]; historyIndex: number; liquify?: unknown[] };
   unpackEdit(r: unknown): PersistedEdit;
   trimEdit(e: PersistedEdit): PersistedEdit;
+  pushStep(e: PersistedEdit | null, current: Snapshot, next: Snapshot, same?: (a: Snapshot, b: Snapshot) => boolean): PersistedEdit;
+  stepEdit(e: PersistedEdit, by: number, same: (a: Snapshot, b: Snapshot) => boolean): { edit: PersistedEdit; steps: number };
+  sameSnapshot(a: Snapshot, b: Snapshot): boolean;
   RECIPE_SECTIONS: readonly string[];
   DEFAULT_SECTIONS: readonly string[];
   SET_EDIT_SCHEMA: Record<string, unknown>;
@@ -73,14 +77,15 @@ export class EditService {
     return loadEditCore();
   }
 
-  /** The photo's current edit (its defaults when it has none) and frame. */
+  /** The photo's current edit; its defaults when it has none. */
+  async snapshot(photo: PhotoRow): Promise<Snapshot> {
+    return (await this.load(photo)).current;
+  }
+
+  /** The photo's current edit and frame. */
   async read(photo: PhotoRow): Promise<{ snapshot: Snapshot; frame: Frame }> {
-    const c = await this.core();
-    const stored = this.catalog.getEdit(photo.id);
-    const snapshot = c.normalizeSnapshot(stored ? c.unpackEdit(stored).snapshot : c.defaultSnapshot(photo.name));
-    const frame = await this.frame(photo, snapshot);
-    if (!this.baselines.has(photo.id)) this.baselines.set(photo.id, { first: snapshot, previous: snapshot });
-    return { snapshot, frame };
+    const snapshot = await this.snapshot(photo);
+    return { snapshot, frame: await this.frame(photo, snapshot) };
   }
 
   async frame(photo: PhotoRow, snapshot: Snapshot): Promise<Frame> {
@@ -106,80 +111,72 @@ export class EditService {
     const c = await this.core();
     if (which === "original") return c.normalizeSnapshot(c.defaultSnapshot(photo.name));
     const b = this.baselines.get(photo.id);
-    return b ? b[which] : (await this.read(photo)).snapshot;
+    return b ? b[which] : this.snapshot(photo);
   }
 
   /** Change the photo's edit: one new history step, saved, the tabs told. Returns what changed. */
   mutate(photo: PhotoRow, next: (current: Snapshot, frame: Frame, c: EditCore) => Snapshot): Promise<{ changed: Changes; snapshot: Snapshot }> {
-    return this.locked(photo.id, async () => {
-      await this.hooks.beforeChange(photo.id);
-      const c = await this.core();
-      const stored = this.catalog.getEdit(photo.id);
-      const e = stored ? c.unpackEdit(stored) : null;
-      const current = c.normalizeSnapshot(e?.snapshot ?? c.defaultSnapshot(photo.name));
+    return this.change(photo, async ({ c, e, current, same }) => {
       const frame = await this.frame(photo, current);
       const after = c.normalizeSnapshot(next(current, frame, c));
       const changed = c.diffEdit(current, after, frame);
-      if (!Object.keys(changed).length) return { changed, snapshot: current };
-      // As the browser does it (useCatalog.updateEdits): drop the redo tail,
-      // and an edit not yet a step of its own history becomes one first.
-      const base = e ? e.history.slice(0, e.historyIndex + 1) : [current];
-      if (!sameJson(base[base.length - 1], current)) base.push(current);
-      const history = [...base, after];
-      this.write(photo.id, c, { snapshot: after, history, historyIndex: history.length - 1 });
-      const b = this.baselines.get(photo.id);
-      this.baselines.set(photo.id, { first: b?.first ?? current, previous: current });
-      return { changed, snapshot: after };
+      return { result: { changed, snapshot: after }, edit: Object.keys(changed).length ? c.pushStep(e, current, after, same) : null };
     });
   }
 
   /** Move `by` steps through the photo's history (negative: undo). */
   step(photo: PhotoRow, by: number): Promise<{ steps: number; changed: Changes }> {
-    return this.locked(photo.id, async () => {
-      await this.hooks.beforeChange(photo.id);
-      const c = await this.core();
-      const stored = this.catalog.getEdit(photo.id);
-      if (!stored) return { steps: 0, changed: {} };
-      const e = c.unpackEdit(stored);
-      const current = c.normalizeSnapshot(e.snapshot);
-      const history = e.history.slice();
-      let index = e.historyIndex;
-      // An edit made since the last step is committed first, as useHistory's undo does.
-      if (!sameJson(c.normalizeSnapshot(history[index]), current)) {
-        history.splice(index + 1, history.length, current);
-        index = history.length - 1;
-      }
-      const target = Math.min(history.length - 1, Math.max(0, index + by));
-      const steps = Math.abs(target - index);
-      if (!steps) return { steps: 0, changed: {} };
-      const snapshot = c.normalizeSnapshot(history[target]);
-      this.write(photo.id, c, { snapshot, history, historyIndex: target });
-      const frame = await this.frame(photo, snapshot);
-      const b = this.baselines.get(photo.id);
-      this.baselines.set(photo.id, { first: b?.first ?? current, previous: current });
-      return { steps, changed: c.diffEdit(current, snapshot, frame) };
+    return this.change(photo, async ({ c, e, current, same }) => {
+      if (!e) return { result: { steps: 0, changed: {} }, edit: null };
+      const { edit, steps } = c.stepEdit(e, by, same);
+      if (!steps) return { result: { steps: 0, changed: {} }, edit: null };
+      const snapshot = c.normalizeSnapshot(edit.snapshot);
+      const changed = c.diffEdit(current, snapshot, await this.frame(photo, snapshot));
+      return { result: { steps, changed }, edit: { ...edit, snapshot } };
     });
   }
 
   // ── Saved recipes: the library's, not one browser's ──
 
-  recipes(): SavedRecipe[] {
-    try {
-      const list = JSON.parse(this.catalog.get(RECIPES_KEY) ?? "[]") as unknown;
-      return Array.isArray(list) ? list.filter(isSavedRecipe) : [];
-    } catch {
-      return [];
-    }
+  async recipes(): Promise<SavedRecipe[]> {
+    let raw: unknown = [];
+    try { raw = JSON.parse(this.catalog.get(RECIPES_KEY) ?? "[]"); } catch { /* none */ }
+    return (await this.core()).parseSavedRecipes(raw);
   }
 
-  setRecipes(list: SavedRecipe[]): void {
-    this.catalog.set(RECIPES_KEY, JSON.stringify(list.filter(isSavedRecipe)));
+  /** Store `list` (whatever of it is a valid recipe); returns what was stored. */
+  async setRecipes(list: unknown): Promise<SavedRecipe[]> {
+    const valid = (await this.core()).parseSavedRecipes(list);
+    this.catalog.set(RECIPES_KEY, JSON.stringify(valid));
     this.hooks.recipesChanged();
+    return valid;
   }
 
-  private write(id: string, c: EditCore, e: PersistedEdit): void {
-    this.catalog.putEdit(id, c.packEdit(c.trimEdit(e)) as never);
-    this.hooks.changed(id);
+  private async load(photo: PhotoRow) {
+    const c = await this.core();
+    const stored = this.catalog.getEdit(photo.id);
+    const e = stored ? c.unpackEdit(stored) : null;
+    const current = c.normalizeSnapshot(e?.snapshot ?? c.defaultSnapshot(photo.name));
+    if (!this.baselines.has(photo.id)) this.baselines.set(photo.id, { first: current, previous: current });
+    return { c, e, current };
+  }
+
+  // One read-modify-write of the photo's record: the tabs holding it save
+  // first, `run` says what the record becomes (null: unchanged), and compare's
+  // "previous" moves to what it was.
+  private change<T>(photo: PhotoRow, run: (x: { c: EditCore; e: PersistedEdit | null; current: Snapshot; same: (a: Snapshot, b: Snapshot) => boolean }) => Promise<{ result: T; edit: PersistedEdit | null }>): Promise<T> {
+    return this.locked(photo.id, async () => {
+      await this.hooks.beforeChange(photo.id);
+      const { c, e, current } = await this.load(photo);
+      const same = (a: Snapshot, b: Snapshot) => c.sameSnapshot(c.normalizeSnapshot(a), c.normalizeSnapshot(b));
+      const { result, edit } = await run({ c, e, current, same });
+      if (edit) {
+        this.catalog.putEdit(photo.id, c.packEdit(c.trimEdit(edit)) as never);
+        this.baselines.set(photo.id, { first: this.baselines.get(photo.id)?.first ?? current, previous: current });
+        this.hooks.changed(photo.id);
+      }
+      return result;
+    });
   }
 
   private locked<T>(id: string, run: () => Promise<T>): Promise<T> {
@@ -189,13 +186,4 @@ export class EditService {
     void next.finally(() => { if (this.locks.get(id) === next) this.locks.delete(id); }).catch(() => {});
     return next;
   }
-}
-
-function sameJson(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
-export function isSavedRecipe(v: unknown): v is SavedRecipe {
-  const r = v as SavedRecipe | null;
-  return !!r && typeof r.name === "string" && !!r.name.trim() && !!r.data && typeof r.data === "object" && Array.isArray(r.data.sections);
 }

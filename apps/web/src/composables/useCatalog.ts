@@ -2,7 +2,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, type R
 import * as api from "../catalog-api";
 import { buildTree, pathOf, type FolderRow } from "../catalogTree";
 import { createEditSaver } from "../editSaver";
-import { trimEdit, type PersistedEdit } from "../edits";
+import { pushStep, trimEdit, type PersistedEdit } from "../edits";
 import { t } from "../i18n";
 import { GROUP_KEYS, SORT_KEYS, type GroupKey, type SortDir, type SortKey } from "../librarySort";
 import { clearState, clearThumbs, loadSession } from "../persistence";
@@ -243,8 +243,7 @@ export function useCatalog<S, V>(opts: {
       const current = e?.snapshot ?? base(photo);
       const next = update(current, photo);
       if (!next) continue;
-      const history = [...(e ? e.history.slice(0, e.historyIndex + 1) : [current]), next];
-      edits.set(id, trimEdit({ snapshot: next, history, historyIndex: history.length - 1 }));
+      edits.set(id, pushStep(e ?? null, current, next));
       saver.mark(id);
       done.push(id);
     }
@@ -268,6 +267,8 @@ export function useCatalog<S, V>(opts: {
   /** The server changed `id`'s edit: take it as it now stands, live if it is the open photo. */
   async function adoptServerEdit(id: string): Promise<void> {
     try {
+      // Not open and never loaded here: it is read when it is next needed.
+      if (id !== activeId.value && !edits.has(id)) return;
       const e = await api.getEdit<S>(id);
       edits.set(id, e);
       if (id === activeId.value && !pendingActivation) opts.adoptEdit(e);
@@ -276,7 +277,7 @@ export function useCatalog<S, V>(opts: {
     }
   }
 
-  /** Re-read one photo's record (its preview changed on the server). */
+  /** Re-read one photo's record (its name or preview changed on the server). */
   async function refreshPhoto(id: string): Promise<void> {
     const p = await api.getPhoto(id);
     if (p) apply(p);
@@ -827,10 +828,7 @@ export function useCatalog<S, V>(opts: {
     }
     if (importProgress.value) return;
     void refreshTree().then(() => selectFolder(selectedFolderId.value, { keepSelection: true })).catch(() => {});
-    const id = activeId.value;
-    if (id && !pendingActivation) {
-      void api.getPhoto(id).then(p => { if (p && activeId.value === id) apply(p); }).catch(() => {});
-    }
+    if (activeId.value && !pendingActivation) void refreshPhoto(activeId.value).catch(() => {});
   }
   onMounted(() => document.addEventListener("visibilitychange", onVisible));
   onBeforeUnmount(() => document.removeEventListener("visibilitychange", onVisible));

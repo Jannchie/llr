@@ -30,7 +30,7 @@ import { killTree } from "./process-tree.js";
 import { handleMcpBody } from "./mcp.js";
 import { BRIDGE_BLOB_LIMIT, BrowserBridge } from "./mcp-bridge.js";
 import { createMcpHost } from "./mcp-tools.js";
-import { EditService, isSavedRecipe, type FrameMeta } from "./edit-core.js";
+import { EditService, type FrameMeta } from "./edit-core.js";
 import { RendererHost } from "./renderer-host.js";
 import { Catalog, CatalogError, ROOT_FOLDER_ID, type PhotoMeta, type PhotoRow } from "./catalog.js";
 import {
@@ -142,9 +142,9 @@ const edits = new EditService(catalog, {
 });
 const mcpHost = createMcpHost({
   catalog, bridge, renderer, edits, supportedExtensions: SUPPORTED_EXTENSIONS,
-  importFile: (path, folderId) => importSourceFile(path, folderId),
-  removePhotoDirs: ids => removePhotoDirs(ids),
-  sessionDirFor: id => sessionDirFor(id),
+  importFile: importSourceFile,
+  removePhotoDirs,
+  sessionDirFor,
   writePreview: async (id, jpeg) => { await writePreview(id, jpeg); },
   version: "0.1.0",
 });
@@ -273,14 +273,13 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
 
   if (pathname === "/recipes") {
     if (method === "GET") {
-      sendJson(response, { recipes: edits.recipes() });
+      sendJson(response, { recipes: await edits.recipes() });
       return;
     }
     if (method === "PUT") {
       const body = await readJson<{ recipes?: unknown }>(request);
-      if (!Array.isArray(body.recipes) || !body.recipes.every(isSavedRecipe)) throw new HttpError(400, "Expected recipes: [{name, data}]");
-      edits.setRecipes(body.recipes);
-      sendJson(response, { recipes: edits.recipes() });
+      if (!Array.isArray(body.recipes)) throw new HttpError(400, "Expected recipes: [{name, data}]");
+      sendJson(response, { recipes: await edits.setRecipes(body.recipes) });
       return;
     }
   }
@@ -1234,10 +1233,7 @@ async function readJsonText(request: IncomingMessage): Promise<string> {
 }
 
 async function readJson<T>(request: IncomingMessage): Promise<T> {
-  if (!isJsonContentType(request.headers["content-type"])) {
-    throw new HttpError(415, "Expected content-type: application/json");
-  }
-  const text = (await readBody(request, JSON_BODY_LIMIT)).toString("utf8");
+  const text = await readJsonText(request);
   if (!text) {
     return {} as T;
   }
@@ -1322,7 +1318,7 @@ function setCors(request: IncomingMessage, response: ServerResponse): void {
     return;
   }
   response.setHeader("Access-Control-Allow-Origin", origin);
-  response.setHeader("Access-Control-Allow-Headers", "content-type, mcp-protocol-version, mcp-session-id, authorization");
+  response.setHeader("Access-Control-Allow-Headers", "content-type, mcp-protocol-version");
   response.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
 }
 

@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 
 import type { McpContent, McpToolResult } from "./mcp.js";
+import { openSse } from "./sse.js";
 
 // A full-resolution decode and export render of a large RAW can take a while;
 // past this, the page is assumed to be stuck.
@@ -22,7 +23,7 @@ const CALL_TIMEOUT_MS = 4 * 60 * 1000;
 export const BRIDGE_BLOB_LIMIT = 256 * 1024 * 1024;
 
 export type TabRole = "user" | "renderer";
-type Tab = { id: string; role: TabRole; response: ServerResponse; openPhoto: string | null; lastActive: number };
+type Tab = { id: string; role: TabRole; response: ServerResponse; send: (data: unknown) => void; openPhoto: string | null; lastActive: number };
 type Pending = {
   tab: string;
   resolve: (r: McpToolResult) => void;
@@ -38,14 +39,11 @@ export class BrowserBridge extends EventEmitter {
   /** A page's event stream. It lasts until the page goes away. */
   open(id: string, role: TabRole, response: ServerResponse): void {
     this.tabs.get(id)?.response.end();
-    response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
+    const { send } = openSse(response);
     response.write(": connected\n\n");
-    const tab: Tab = { id, role, response, openPhoto: null, lastActive: Date.now() };
+    const tab: Tab = { id, role, response, send, openPhoto: null, lastActive: Date.now() };
     this.tabs.set(id, tab);
-    // An idle proxy or the server's own socket timeout would otherwise cut it.
-    const heartbeat = setInterval(() => { if (!response.writableEnded) response.write(": ping\n\n"); }, 15_000);
     response.on("close", () => {
-      clearInterval(heartbeat);
       if (this.tabs.get(id) !== tab) return;
       this.tabs.delete(id);
       for (const [callId, p] of this.pending) {
@@ -83,7 +81,7 @@ export class BrowserBridge extends EventEmitter {
 
   /** Tell the user's tabs something changed underneath them. */
   broadcast(event: Record<string, unknown>): void {
-    for (const tab of this.tabs.values()) if (tab.role === "user") send(tab.response, event);
+    for (const tab of this.tabs.values()) if (tab.role === "user") tab.send(event);
   }
 
   /** Run `name` in the renderer. `blob`: a file the call uploaded, handed back with the result. */
@@ -131,7 +129,7 @@ export class BrowserBridge extends EventEmitter {
         resolve: r => resolve(entry.blob ? { ...r, blob: entry.blob } : r),
       };
       this.pending.set(callId, entry);
-      send(tab.response, { type: "call", id: callId, name, args });
+      tab.send({ type: "call", id: callId, name, args });
     });
   }
 
@@ -140,10 +138,6 @@ export class BrowserBridge extends EventEmitter {
     if (p) clearTimeout(p.timer);
     this.pending.delete(callId);
   }
-}
-
-function send(response: ServerResponse, data: unknown): void {
-  if (!response.writableEnded) response.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
 function isContent(v: unknown): v is McpContent {

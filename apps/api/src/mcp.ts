@@ -100,7 +100,7 @@ export async function handleMcpBody(host: McpHost, body: string): Promise<unknow
   }
   if (Array.isArray(parsed)) {
     if (!parsed.length) return errorOf(null, INVALID_REQUEST, "Empty batch");
-    // In order, one at a time: the tools act on one photo in one browser tab.
+    // In order, one at a time: a batch answers in the order it was asked, and a later call may build on an earlier one (set_edit, then compare).
     const out: JsonRpcResponse[] = [];
     for (const m of parsed) {
       const r = await handleOne(host, m);

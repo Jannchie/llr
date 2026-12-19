@@ -82,11 +82,11 @@ export interface ExportPlan {
   params: Partial<EditParams> | ((meta: LinearMeta) => Partial<EditParams>);
   /** Decode size; absent = full resolution (an export). */
   /**
-   * A smaller decode than the full-resolution export's. `purpose: "preview"`
-   * lets the worker keep it, for a caller that will render the same photo
-   * again soon (the MCP renderer); by default it is a one-off.
+   * A smaller decode than the full-resolution export's. `cache` lets the
+   * worker keep it, for a caller that will render the same photo again soon
+   * (the MCP renderer); by default it is a one-off.
    */
-  decode?: { halfSize: boolean; maxSize: number; purpose?: "preview" | "export" };
+  decode?: { halfSize: boolean; maxSize: number; cache?: boolean };
   curveLUT: Float32Array;
   profileLUT: (meta: LinearMeta) => ProfileCurve;
   /** Crop-aware output dims + source transform for the full-res frame. */
@@ -107,7 +107,7 @@ export async function renderPlan(plan: ExportPlan, out: RenderOutput): Promise<{
     // Full resolution for an export (no half-size, no cap); purpose keeps
     // this one-off decode out of the worker's caches.
     const lin = await fetchLinear({
-      sourceId: plan.sourceId, halfSize: plan.decode?.halfSize ?? false, maxSize: plan.decode?.maxSize ?? 0, ...(plan.decode?.purpose === "preview" ? {} : { purpose: "export" as const }),
+      sourceId: plan.sourceId, halfSize: plan.decode?.halfSize ?? false, maxSize: plan.decode?.maxSize ?? 0, ...(plan.decode?.cache ? {} : { purpose: "export" as const }),
       profileId: plan.profileId, dcpCode: plan.dcpCode, denoise: plan.denoise,
       ...plan.lookRequest, erase: plan.erase,
     });
