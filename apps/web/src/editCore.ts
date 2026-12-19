@@ -328,7 +328,7 @@ export function diffEdit(before: Snapshot, after: Snapshot, f?: AssistantFrame |
 export const num = (min: number, max: number, description?: string) => ({ type: "number", minimum: min, maximum: max, ...(description ? { description } : {}) });
 export const REGION_SCHEMA = {
   type: "object",
-  description: "Only this part of the photo, enlarged — for a closer look at detail, noise, an edge, a face. x,y is its top-left corner and w,h its size, as fractions of the picture view_image returns (0,0 is the top-left). Omit for the whole frame.",
+  description: "Only this part of the photo, enlarged — for a closer look at detail, noise, an edge, a face; a small one is cut from the full-resolution image, down to one photo pixel per pixel shown. x,y is its top-left corner and w,h its size, as fractions of the picture view_image returns (0,0 is the top-left). Omit for the whole frame.",
   properties: { x: num(0, 1), y: num(0, 1), w: num(REGION_MIN, 1), h: num(REGION_MIN, 1) },
   required: ["x", "y", "w", "h"],
 };
