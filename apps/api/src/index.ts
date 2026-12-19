@@ -134,8 +134,6 @@ const bridge = new BrowserBridge();
 const webUrl = process.env.LLR_WEB_URL ?? "http://127.0.0.1:41180";
 const renderer = new RendererHost(bridge, { webUrl, profileDir: resolve(cacheRoot, "renderer-profile") });
 const edits = new EditService(catalog, {
-  // A tab holding the photo saves what it has not yet, so the change lands on it.
-  beforeChange: id => bridge.callHolders(id, "flush_edit", { photo: id }, 5000),
   changed: id => bridge.broadcast({ type: "edit", id }),
   recipesChanged: () => bridge.broadcast({ type: "recipes" }),
   probe: (photo, snapshot) => probeFrame(photo.id, snapshot),
@@ -523,9 +521,11 @@ async function routeCatalog(pathname: string, method: string, request: IncomingM
     return;
   }
   if (editId && method === "PUT") {
-    const body = await readJson<{ snapshot?: unknown; history?: unknown; historyIndex?: unknown; liquify?: unknown }>(request);
-    catalog.putEdit(editId, validateEdit(body));
-    sendJson(response, { ok: true });
+    const body = await readJson<{ snapshot?: unknown; history?: unknown; historyIndex?: unknown; liquify?: unknown; baseRevision?: unknown }>(request);
+    // `baseRevision`: the revision the edit was made on (catalog.putEdit); a
+    // stale one is a 409, and the client takes the stored edit instead.
+    const base = typeof body.baseRevision === "number" && Number.isInteger(body.baseRevision) && body.baseRevision >= 0 ? body.baseRevision : undefined;
+    sendJson(response, { ok: true, revision: catalog.putEdit(editId, validateEdit(body), Date.now(), base) });
     return;
   }
 

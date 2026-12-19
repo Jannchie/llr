@@ -1171,7 +1171,7 @@ const {
   selectSource, openPhoto, setView,
   selectFolder, toggleExpanded, createFolder, renameFolder, moveFolder, deleteFolder,
   removePhotos, pendingRemoval, undoRemoval, renamePhoto, movePhotos, importFiles, importDropped, importPickedDirectory,
-  savePreview, boot, updateEdits, snapshotOf, reloadLibrary, flushEdit, adoptServerEdit, refreshPhoto,
+  savePreview, boot, updateEdits, snapshotOf, reloadLibrary, adoptServerEdit, refreshPhoto,
 } = useCatalog<Snapshot, typeof viewSettings>({
   api: API,
   errorMessage, cropMode,
@@ -3214,8 +3214,9 @@ const {
 //
 // The MCP tools run on the server, which changes edits itself (with editCore,
 // the same code as above). A tab of the user's only follows along: it says
-// which photo it has open, saves on request before the server changes that
-// photo's edit, and takes the change when it lands. The headless page the
+// which photo it has open and takes a change when it lands (a save of its own
+// made on the edit before that change is refused as stale, useCatalog's
+// revisions, and the tab takes the stored edit). The headless page the
 // server starts for pixels (?renderer=1) renders snapshots it is handed,
 // off-screen, the way a batch export renders a photo that is not open.
 const mcpSnapshot = (v: unknown): NormalizedSnapshot => {
@@ -3269,9 +3270,6 @@ const rendererHandlers: Record<string, BridgeHandler> = {
 useMcpBridge(RENDERER ? { role: "renderer", handlers: rendererHandlers } : {
   role: "user",
   openPhoto: activeId,
-  handlers: {
-    flush_edit: async a => { await flushEdit(mcpPhoto(a.photo)); return textContent({ ok: true }); },
-  },
   onEvent: ev => {
     if (ev.type === "edit" && ev.id) void adoptServerEdit(ev.id);
     else if (ev.type === "photo" && ev.id) void refreshPhoto(ev.id).catch(() => {});

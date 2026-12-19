@@ -242,11 +242,17 @@ a tab of the user's:
   It is stopped after five idle minutes and with the API. After an edit
   settles, the API has it render the photo's stored preview as well.
 - **The user's tabs** hold the same stream as `user`: they report the photo
-  they have open (the tools' default), save on request before the API
-  changes that photo's edit (`flush_edit`; saves from the tab are held until
-  the change comes back, so neither side's write lands on the other's), and
-  take the `edit`, `photo`, `catalog` and `recipes` events that follow a
-  change, so what they show and their undo history stay the API's.
+  they have open (the tools' default) and take the `edit`, `photo`,
+  `catalog` and `recipes` events that follow a change, so what they show and
+  their undo history stay the API's.
+- **Concurrent writers** — a tab and an MCP client on one photo — are kept
+  apart by the edit's revision (its `updatedAt`, strictly increasing). Every
+  write names the revision it was made on, and the catalog refuses one whose
+  base has moved on (`catalog.putEdit`, a 409 over HTTP). A tab whose save is
+  refused takes the stored edit, losing the change it made in that moment
+  rather than undoing one it never saw; the API's EditService, whose write
+  is refused because a tab saved between its read and its write, reads again
+  and applies its change on top.
 
 ## Testing
 

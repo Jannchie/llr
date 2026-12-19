@@ -83,22 +83,21 @@ describe("browser bridge", () => {
     expect(out.blob?.toString()).toBe("jpg");
   });
 
-  it("knows the photo open in the user's tab used last, and asks only the tabs holding a photo", async () => {
+  it("knows the photo open in the user's tab used last, and tells the user tabs what changed", () => {
     const bridge = new BrowserBridge();
     const a = fakeResponse();
     const b = fakeResponse();
+    const r = fakeResponse();
     bridge.open("a", "user", a as unknown as ServerResponse);
     bridge.open("b", "user", b as unknown as ServerResponse);
+    bridge.open("r", "renderer", r as unknown as ServerResponse);
     bridge.update("a", { openPhoto: "p1", active: true });
     bridge.update("b", { openPhoto: "p2" });
     expect(bridge.openPhoto()).toBe("p1");
-    const asked = bridge.callHolders("p2", "flush_edit", { photo: "p2" }, 1000);
-    expect(a.frames).toEqual([]);
-    expect(b.frames).toMatchObject([{ type: "call", name: "flush_edit" }]);
-    bridge.result("b", (b.frames[0] as { id: string }).id, [], undefined);
-    await asked;
     bridge.broadcast({ type: "edit", id: "p2" });
     expect(a.frames).toMatchObject([{ type: "edit", id: "p2" }]);
+    expect(b.frames).toMatchObject([{ type: "edit", id: "p2" }]);
+    expect(r.frames).toEqual([]);
   });
 
   it("fails calls in flight when their page goes away, and passes on an error it reports", async () => {

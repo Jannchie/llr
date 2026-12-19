@@ -141,6 +141,10 @@ describe("edits", () => {
     expect(catalog.getEdit("p")).toEqual({ snapshot: { a: 1 }, history: [{ a: 0 }, { a: 1 }], historyIndex: 1, updatedAt: 5 });
     catalog.putEdit("p", { snapshot: { a: 2 }, history: [{ a: 2 }], historyIndex: 0 }, 6);
     expect(catalog.getEdit("p")).toMatchObject({ snapshot: { a: 2 }, updatedAt: 6 });
+    // A write from a stale copy is refused; revisions only go up.
+    expect(() => catalog.putEdit("p", { snapshot: { a: 3 }, history: [{ a: 3 }], historyIndex: 0 }, 7, 5)).toThrow(/changed/);
+    expect(catalog.putEdit("p", { snapshot: { a: 3 }, history: [{ a: 3 }], historyIndex: 0 }, 1, 6)).toBe(7);
+    expect(catalog.editRevision("p")).toBe(7);
   });
 
   it("keeps the liquify stroke table beside the snapshots", () => {

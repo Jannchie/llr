@@ -20,6 +20,8 @@ export function createEditSaver<S>(opts: {
   put: (id: string, edit: PersistedEdit<S>, init?: { keepalive?: boolean }) => Promise<void>;
   /** Called once when saves start failing — not on every retry. */
   onFailing?: (error: unknown) => void;
+  /** The stored edit moved on since this one was made on it (a 409): nothing was written, and retrying cannot help. */
+  onConflict?: (id: string) => void;
 }) {
   const dirty = new Set<string>();
   // Photos whose last save did not land. Kept apart from `dirty` so that a
@@ -74,6 +76,7 @@ export function createEditSaver<S>(opts: {
         (error: unknown) => {
           // The photo is gone from the library: there is nothing left to save to.
           if (statusOf(error) === 404) { unsaved.delete(id); settle(); return; }
+          if (statusOf(error) === 409) { unsaved.delete(id); settle(); opts.onConflict?.(id); return; }
           failed(id, error);
         },
       );

@@ -18,7 +18,6 @@ beforeEach(() => {
   events = [];
   probes = 0;
   service = new EditService(catalog, {
-    beforeChange: async id => { events.push(`flush ${id}`); },
     changed: id => events.push(`changed ${id}`),
     recipesChanged: () => events.push("recipes"),
     probe: async () => { probes += 1; return META; },
@@ -39,7 +38,7 @@ describe("edits changed on the server", () => {
   it("makes set_edit one history step, saved, with the tabs asked first and told after", async () => {
     const r = await service.mutate(photo, (s, f, c) => c.assistantEditOf(s, { sliders: { exposure: 0.6, contrast: 20 } }, f));
     expect(r.changed).toEqual({ exposure: { from: 0, to: 0.6 }, contrast: { from: 0, to: 20 } });
-    expect(events).toEqual([`flush ${photo.id}`, `changed ${photo.id}`]);
+    expect(events).toEqual([`changed ${photo.id}`]);
     const stored = catalog.getEdit(photo.id)!;
     expect(stored.historyIndex).toBe(1);
     expect(stored.history).toHaveLength(2);
@@ -84,6 +83,23 @@ describe("edits changed on the server", () => {
     expect(exposureOf(await service.baseline(photo, "previous"))).toBe(0.3);
     expect(exposureOf(await service.baseline(photo, "first"))).toBe(0);
     expect(exposureOf(await service.baseline(photo, "original"))).toBe(0);
+  });
+
+  it("lands on top of a tab's save that arrives mid-change instead of writing over it", async () => {
+    const c = await service.core();
+    let raced = false;
+    await service.mutate(photo, (s, f, core) => {
+      if (!raced) {
+        raced = true;
+        // A tab saves contrast 40 between the service's read and its write.
+        const tab = core.normalizeSnapshot({ ...s, recipe: { ...(s.recipe as object), contrast: 40 } });
+        catalog.putEdit(photo.id, core.packEdit({ snapshot: tab, history: [s, tab], historyIndex: 1 }) as never);
+      }
+      return core.assistantEditOf(s, { sliders: { exposure: 0.5 } }, f);
+    });
+    const stored = c.unpackEdit(catalog.getEdit(photo.id)!);
+    expect(stored.snapshot.recipe).toMatchObject({ exposure: 0.5, contrast: 40 });
+    expect(stored.history).toHaveLength(3);
   });
 
   it("keeps the saved recipes in the catalog", async () => {

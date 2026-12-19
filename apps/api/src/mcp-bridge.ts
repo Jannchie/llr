@@ -6,9 +6,8 @@
 //   a call goes down the stream as an event, its answer comes back on
 //   POST /mcp/bridge/result, and a file it produced (an export's JPEG) on
 //   PUT /mcp/bridge/blob/<call id>, so it never travels as base64 in JSON;
-// * the user's own tabs, which run nothing for MCP: they are told when an edit
-//   or the library changed under them, and asked to save what they have not
-//   yet before the server changes an edit they hold.
+// * the user's own tabs, which run nothing for MCP: they say which photo they
+//   have open, and are told when an edit or the library changed under them.
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
@@ -90,12 +89,6 @@ export class BrowserBridge extends EventEmitter {
     for (const t of this.tabs.values()) if (t.role === "renderer") renderer = t;
     if (!renderer) return Promise.reject(new Error("The renderer is not running"));
     return this.callTab(renderer, name, args, CALL_TIMEOUT_MS);
-  }
-
-  /** Ask every user tab that has `photo` open to run `name`; settles once all answered or `timeoutMs` passed. */
-  async callHolders(photo: string, name: string, args: Record<string, unknown>, timeoutMs: number): Promise<void> {
-    const holders = [...this.tabs.values()].filter(t => t.role === "user" && t.openPhoto === photo);
-    await Promise.allSettled(holders.map(t => this.callTab(t, name, args, timeoutMs)));
   }
 
   /** The page's answer to a call. False: no such call is waiting (timed out, or never was). */

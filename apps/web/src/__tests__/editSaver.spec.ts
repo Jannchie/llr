@@ -12,7 +12,7 @@ const httpError = (status: number) => Object.assign(new Error(`HTTP ${status}`),
 function harness() {
   const stored = new Map<string, PersistedEdit<Snap>>();
   const edits = new Map<string, PersistedEdit<Snap>>();
-  const state = { down: null as Error | null, calls: 0, failures: 0 };
+  const state = { down: null as Error | null, calls: 0, failures: 0, conflicts: [] as string[] };
   const saver = createEditSaver<Snap>({
     edit: id => edits.get(id),
     put: async (id, e) => {
@@ -21,6 +21,7 @@ function harness() {
       stored.set(id, e);
     },
     onFailing: () => { state.failures += 1; },
+    onConflict: id => { state.conflicts.push(id); },
   });
   return { saver, stored, edits, state };
 }
@@ -114,6 +115,19 @@ describe("createEditSaver", () => {
     saver.mark("gone");
     saver.flush();
     await settle();
+    expect(saver.failing.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(state.calls).toBe(1);
+  });
+
+  it("hands a stale save (409) to the caller instead of retrying it", async () => {
+    const { saver, edits, state } = harness();
+    edits.set("p", edit(1));
+    state.down = httpError(409);
+    saver.mark("p");
+    saver.flush();
+    await settle();
+    expect(state.conflicts).toEqual(["p"]);
     expect(saver.failing.value).toBe(false);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(state.calls).toBe(1);

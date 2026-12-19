@@ -20,7 +20,7 @@ the user's disk are never touched).
 | PATCH | `/photos/move` | Move photos to a folder |
 | POST | `/photos/delete` | Remove photos (rows first, files best-effort) |
 | GET / PATCH / DELETE | `/photos/:id` | One photo's record; rename; remove |
-| GET / PUT | `/photos/:id/edit` | The stored edit: snapshot plus undo history |
+| GET / PUT | `/photos/:id/edit` | The stored edit: snapshot plus undo history, and its revision (`updatedAt`); a PUT names its `baseRevision` and is a 409 if the edit moved on |
 | GET | `/photos/:id/(thumb\|embedded\|edited).jpg` | Previews, served immutable |
 | PUT | `/photos/:id/preview` | Store the rendering of the photo's edit |
 | POST | `/render-linear` | Decode to scene-linear pixels (binary response) |

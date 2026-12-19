@@ -2,7 +2,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, type R
 import * as api from "../catalog-api";
 import { buildTree, pathOf, type FolderRow } from "../catalogTree";
 import { createEditSaver } from "../editSaver";
-import { pushStep, trimEdit, type PersistedEdit } from "../edits";
+import { pushStep, type PersistedEdit } from "../edits";
 import { t } from "../i18n";
 import { GROUP_KEYS, SORT_KEYS, type GroupKey, type SortDir, type SortKey } from "../librarySort";
 import { clearState, clearThumbs, loadSession } from "../persistence";
@@ -128,11 +128,37 @@ export function useCatalog<S, V>(opts: {
   // there (editSaver.ts): a save that fails is retried until it lands, and
   // `saver.failing` — the footer's alert — stands for as long as it has not.
   // Not a toast: that sits over the footer, on top of the retry it would offer.
-  const saver = createEditSaver<S>({ edit: id => held.has(id) ? undefined : edits.get(id), put: api.putEdit });
-  // Photos the server is about to change (flushEdit): nothing of theirs is
-  // saved from here until the change comes back (adoptServerEdit), or what
-  // this tab held would land on top of it.
-  const held = new Set<string>();
+  // The stored revision each edit here was made on, sent with its save: the
+  // server refuses a save whose base has moved on (another tab, an MCP client
+  // changed it meanwhile), and this tab then takes the stored edit instead of
+  // writing over a change it never saw.
+  const revisions = new Map<string, number>();
+  // One save per photo at a time: a second sent while the first is in flight
+  // would name the revision the first is replacing and be refused as stale.
+  const saving = new Map<string, Promise<void>>();
+  function putEdit(id: string, e: PersistedEdit<S>, init?: { keepalive?: boolean }): Promise<void> {
+    const send = async () => { revisions.set(id, await api.putEdit(id, e, revisions.get(id) ?? 0, init)); };
+    // The tab is closing: there is no waiting for anything.
+    if (init?.keepalive) return send();
+    const run = (saving.get(id) ?? Promise.resolve()).catch(() => {}).then(send);
+    saving.set(id, run);
+    void run.finally(() => { if (saving.get(id) === run) saving.delete(id); }).catch(() => {});
+    return run;
+  }
+  const saver = createEditSaver<S>({
+    edit: id => edits.get(id),
+    put: putEdit,
+    onConflict: id => {
+      if (id === activeId.value) errorMessage.value = t("error.editConflict");
+      void adoptServerEdit(id).catch(fail);
+    },
+  });
+  /** `id`'s stored edit, and the revision saves of it are made on. */
+  async function fetchEdit(id: string): Promise<PersistedEdit<S> | null> {
+    const { edit, revision } = await api.getEdit<S>(id);
+    revisions.set(id, revision);
+    return edit;
+  }
   let persistTimer = 0;
   // A removal inside its undo window: gone from every list here, untouched on
   // the server. `perFolder` is how many each folder lost, for the tree's counts;
@@ -166,7 +192,7 @@ export function useCatalog<S, V>(opts: {
   // snapshot with the committed history, so capturing mid-debounce would store
   // a snapshot that no history entry holds — undo would then jump two steps.
   function syncLiveToMap(id: string | null): void {
-    if (!id || id === pendingActivation || held.has(id)) return;
+    if (!id || id === pendingActivation) return;
     opts.flushPendingHistory();
     edits.set(id, opts.captureEdit());
     saver.mark(id);
@@ -239,7 +265,7 @@ export function useCatalog<S, V>(opts: {
       const photo = photosById.get(id) ?? await api.getPhoto(id);
       if (!photo) continue;
       let e = edits.get(id);
-      if (e === undefined) e = await api.getEdit<S>(id);
+      if (e === undefined) e = await fetchEdit(id);
       const current = e?.snapshot ?? base(photo);
       const next = update(current, photo);
       if (!next) continue;
@@ -251,30 +277,21 @@ export function useCatalog<S, V>(opts: {
     return done;
   }
 
-  /**
-   * Save `id`'s edit now, ahead of a change the server is about to make to it,
-   * and hold further saves of it until that change arrives (or 10 s pass).
-   */
-  async function flushEdit(id: string): Promise<void> {
-    if (persistTimer) { clearTimeout(persistTimer); persistTimer = 0; }
-    syncLiveToMap(id);
-    const e = edits.get(id);
-    held.add(id);
-    setTimeout(() => held.delete(id), 10_000);
-    if (e) await api.putEdit(id, trimEdit(e));
-  }
-
   /** The server changed `id`'s edit: take it as it now stands, live if it is the open photo. */
   async function adoptServerEdit(id: string): Promise<void> {
-    try {
-      // Not open and never loaded here: it is read when it is next needed.
-      if (id !== activeId.value && !edits.has(id)) return;
-      const e = await api.getEdit<S>(id);
-      edits.set(id, e);
-      if (id === activeId.value && !pendingActivation) opts.adoptEdit(e);
-    } finally {
-      held.delete(id);
+    // Not open and never loaded here: it is read when it is next needed.
+    if (id !== activeId.value && !edits.has(id)) return;
+    const e = await fetchEdit(id);
+    edits.set(id, e);
+    if (id !== activeId.value || pendingActivation) return;
+    // A change made here and not yet saved gives way to the stored edit, the
+    // same as a save refused as stale would: say so, rather than let it vanish.
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = 0;
+      errorMessage.value = t("error.editConflict");
     }
+    opts.adoptEdit(e);
   }
 
   /** Re-read one photo's record (its name or preview changed on the server). */
@@ -288,7 +305,7 @@ export function useCatalog<S, V>(opts: {
     if (id === activeId.value) return opts.captureEdit().snapshot;
     let e = edits.get(id);
     if (e === undefined) {
-      e = await api.getEdit<S>(id);
+      e = await fetchEdit(id);
       edits.set(id, e);
     }
     return e?.snapshot ?? null;
@@ -322,7 +339,7 @@ export function useCatalog<S, V>(opts: {
       activePhoto.value = photo;
       let e = edits.get(id);
       if (e === undefined) {
-        e = await api.getEdit<S>(id);
+        e = await fetchEdit(id);
         if (stale()) return false;
         edits.set(id, e);
       }
@@ -458,6 +475,7 @@ export function useCatalog<S, V>(opts: {
     for (const id of gone) {
       photosById.delete(id);
       edits.delete(id);
+      revisions.delete(id);
       saver.forget(id);
       selectedIds.delete(id);
       invalidIds.delete(id);
@@ -842,6 +860,6 @@ export function useCatalog<S, V>(opts: {
     activateSource, selectSource, openPhoto, setView,
     selectFolder, toggleExpanded, createFolder, renameFolder, moveFolder, deleteFolder,
     removePhotos, pendingRemoval, undoRemoval, renamePhoto, movePhotos, importFiles, importDropped, importPickedDirectory,
-    savePreview, boot, updateEdits, snapshotOf, reloadLibrary, flushEdit, adoptServerEdit, refreshPhoto,
+    savePreview, boot, updateEdits, snapshotOf, reloadLibrary, adoptServerEdit, refreshPhoto,
   };
 }

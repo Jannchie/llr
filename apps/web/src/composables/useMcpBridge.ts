@@ -3,9 +3,8 @@
  * MCP tools run on the server; a page takes part in one of two ways:
  *
  * - `user`, every tab the user opens: it says which photo it has open (the
- *   tools' default photo), saves on request before the server changes an edit
- *   it holds, and hears when an edit, the library or the recipes changed
- *   under it, so it can follow along.
+ *   tools' default photo) and hears when an edit, the library or the recipes
+ *   changed under it, so it can follow along.
  * - `renderer`, the headless page the server starts (`?renderer=1`): it runs
  *   the WebGL pipeline for the tools that need pixels.
  *
@@ -23,7 +22,7 @@ export type BridgeEvent = { type: string; id?: string; removed?: string[] };
 export function useMcpBridge(opts: {
   role: "user" | "renderer";
   /** What this page runs when the server asks, by name. */
-  handlers: Record<string, BridgeHandler>;
+  handlers?: Record<string, BridgeHandler>;
   /** Something changed on the server under this page. */
   onEvent?: (event: BridgeEvent) => void;
   /** The photo this tab has open, reported for the tools' default (user tabs). */
@@ -46,7 +45,7 @@ export function useMcpBridge(opts: {
   async function runCall(id: string, name: string, args: Record<string, unknown>): Promise<void> {
     let body: Record<string, unknown>;
     try {
-      const handler = opts.handlers[name];
+      const handler = opts.handlers?.[name];
       if (!handler) throw new Error(`This page cannot run ${name}; reload it`);
       const out = await handler(args ?? {});
       if (Array.isArray(out)) body = { id, content: out };

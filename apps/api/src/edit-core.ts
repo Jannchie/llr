@@ -53,8 +53,6 @@ export type SavedRecipe = { name: string; data: RecipeData };
 const RECIPES_KEY = "recipes";
 
 export type EditServiceHooks = {
-  /** Ask the open tabs that hold `id` to save what they have not yet, before it is read. */
-  beforeChange: (id: string) => Promise<void>;
   /** The stored edit of `id` changed; the tabs reload it. */
   changed: (id: string) => void;
   /** The saved recipes changed. */
@@ -158,24 +156,31 @@ export class EditService {
     const e = stored ? c.unpackEdit(stored) : null;
     const current = c.normalizeSnapshot(e?.snapshot ?? c.defaultSnapshot(photo.name));
     if (!this.baselines.has(photo.id)) this.baselines.set(photo.id, { first: current, previous: current });
-    return { c, e, current };
+    return { c, e, current, revision: stored?.updatedAt ?? 0 };
   }
 
-  // One read-modify-write of the photo's record: the tabs holding it save
-  // first, `run` says what the record becomes (null: unchanged), and compare's
-  // "previous" moves to what it was.
+  // One read-modify-write of the photo's record: `run` says what the record
+  // becomes (null: unchanged), and compare's "previous" moves to what it was.
+  // The write is conditional on the revision read (catalog.putEdit): a tab's
+  // save that landed in between makes it read and run again, on top of that
+  // save, rather than write over it.
   private change<T>(photo: PhotoRow, run: (x: { c: EditCore; e: PersistedEdit | null; current: Snapshot; same: (a: Snapshot, b: Snapshot) => boolean }) => Promise<{ result: T; edit: PersistedEdit | null }>): Promise<T> {
     return this.locked(photo.id, async () => {
-      await this.hooks.beforeChange(photo.id);
-      const { c, e, current } = await this.load(photo);
-      const same = (a: Snapshot, b: Snapshot) => c.sameSnapshot(c.normalizeSnapshot(a), c.normalizeSnapshot(b));
-      const { result, edit } = await run({ c, e, current, same });
-      if (edit) {
-        this.catalog.putEdit(photo.id, c.packEdit(c.trimEdit(edit)) as never);
+      for (let attempt = 1; ; attempt += 1) {
+        const { c, e, current, revision } = await this.load(photo);
+        const same = (a: Snapshot, b: Snapshot) => c.sameSnapshot(c.normalizeSnapshot(a), c.normalizeSnapshot(b));
+        const { result, edit } = await run({ c, e, current, same });
+        if (!edit) return result;
+        try {
+          this.catalog.putEdit(photo.id, c.packEdit(c.trimEdit(edit)) as never, Date.now(), revision);
+        } catch (error) {
+          if ((error as { status?: number }).status === 409 && attempt < 5) continue;
+          throw error;
+        }
         this.baselines.set(photo.id, { first: this.baselines.get(photo.id)?.first ?? current, previous: current });
         this.hooks.changed(photo.id);
+        return result;
       }
-      return result;
     });
   }
 
