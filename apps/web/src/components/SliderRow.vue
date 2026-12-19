@@ -85,7 +85,7 @@ async function onCommit(e: Event): Promise<void> {
 </script>
 
 <template>
-  <div :class="['slider', rowClass, { 'is-modified': showModified && modelValue !== resetValue }]"
+  <div :class="['slider-row', rowClass, { 'is-modified': showModified && modelValue !== resetValue }]"
     :style="dotColor ? { '--fill': dotColor } : undefined">
     <div class="slider-head">
       <span v-if="dotColor" class="hsl-dot" :style="{ background: dotColor }" />
@@ -94,7 +94,7 @@ async function onCommit(e: Event): Promise<void> {
         :value="modelValue" :aria-label="label"
         @input="onInput" @change="onCommit" @blur="onCommit" />
     </div>
-    <span class="range-wrap" :class="{ 'is-dragging': dragging }" :style="rangeVars">
+    <span class="range-wrap" :class="{ 'is-grabbed': dragging }" :style="rangeVars">
       <span class="range-rail" :style="track ? { background: track } : undefined" />
       <span v-if="!track" class="range-fill" />
       <span v-if="markFrac != null" class="range-mark" :style="{ '--range-r': markFrac }" />

@@ -140,7 +140,7 @@ function onDragStart(e: DragEvent, id: string): void {
                      shell as an incoming file and pops the import overlay. -->
                 <img :src="thumbSrc(item.photo)" :alt="item.photo.name" draggable="false" decoding="async" />
                 <span v-if="item.photo.id === activeId && rendering" class="thumb-loading" aria-hidden="true">
-                  <span class="spinner" />
+                  <span class="spin-ring" />
                 </span>
                 <span v-if="assisting(item.photo.id)" class="film-assisting" :title="t('film.assisting')">
                   <JIcon :icon="IconSparkle" />

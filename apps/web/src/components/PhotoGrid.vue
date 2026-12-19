@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from "vue";
-import ContextMenu, { type MenuItem } from "./ContextMenu.vue";
+import { useMenu, type MenuItem } from "@roku-ui/vue";
 import InlineEdit from "./InlineEdit.vue";
 import { t } from "../i18n";
 import { rowAt, useVirtualRows } from "../composables/useVirtualRows";
@@ -468,88 +468,59 @@ function commitRename(photo: Photo, name: string): void {
 
 // ── Context menu ──
 
-const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null);
+// Drawn by the app's one RMenuHost (App.vue). Each item carries what it does;
+// "open" and "copy settings" take the photo the menu was opened on, so the
+// action cannot be confused by the selection changing under it.
+const menu = useMenu();
+let dividers = 0;
+const divider = (): MenuItem => ({ id: `divider-${dividers++}`, divider: true });
 
 const selectionItems = (): MenuItem[] => [
-  { id: "selectAll", label: t("grid.selectAll") },
-  { id: "invert", label: t("grid.invertSelection") },
-  { id: "clear", label: t("grid.clearSelection"), disabled: !props.selectedIds.size },
+  { id: "selectAll", label: t("grid.selectAll"), onSelect: () => { for (const p of ordered.value) props.selectedIds.add(p.id); } },
+  { id: "invert", label: t("grid.invertSelection"), onSelect: invertSelection },
+  { id: "clear", label: t("grid.clearSelection"), disabled: !props.selectedIds.size, onSelect: () => props.selectedIds.clear() },
 ];
 
-// The menu carries the id of the photo it was opened on for "open", so the
-// action cannot be confused by the selection changing under it.
 function cellMenu(photo: Photo): MenuItem[] {
   const ids = selection();
   const none = !ids.length;
   return [
-    { id: `open:${photo.id}`, label: t("grid.open") },
-    { id: "rename", label: t("grid.rename"), disabled: ids.length !== 1 },
-    { id: "-" },
-    { id: `copySettings:${photo.id}`, label: t("grid.copySettings") },
-    { id: "pasteSettings", label: t("grid.pasteSettings", { n: ids.length }), disabled: none || !props.canPaste },
-    { id: "-" },
-    { id: "export", label: t("grid.export", { n: ids.length }), disabled: none },
-    { id: "-" },
+    { id: "open", label: t("grid.open"), onSelect: () => emit("open", photo.id) },
+    { id: "rename", label: t("grid.rename"), disabled: ids.length !== 1, onSelect: () => { renamingId.value = ids[0]; } },
+    divider(),
+    { id: "copySettings", label: t("grid.copySettings"), onSelect: () => emit("copySettings", photo.id) },
+    { id: "pasteSettings", label: t("grid.pasteSettings", { n: ids.length }), disabled: none || !props.canPaste, onSelect: () => emit("pasteSettings", ids) },
+    divider(),
+    { id: "export", label: t("grid.export", { n: ids.length }), disabled: none, onSelect: () => emit("export", ids) },
+    divider(),
     {
       id: "move", label: t("grid.moveTo"), disabled: none || !props.moveTargets.length,
-      children: props.moveTargets.map(f => ({ id: `move:${f.id}`, label: f.label })),
+      submenu: props.moveTargets.map(f => ({ id: `move:${f.id}`, label: f.label, onSelect: () => emit("move", ids, f.id) })),
     },
-    { id: "-" },
+    divider(),
     ...selectionItems(),
-    { id: "-" },
-    { id: "remove", label: t("grid.remove"), danger: true, disabled: none },
+    divider(),
+    { id: "remove", label: t("grid.remove"), danger: true, disabled: none, onSelect: () => emit("remove", ids) },
   ];
 }
 
 function emptyMenu(): MenuItem[] {
   return [
     ...selectionItems(),
-    { id: "-" },
-    { id: "newFolder", label: t("tree.newFolder") },
-    { id: "importFiles", label: t("tree.importFiles") },
+    divider(),
+    { id: "newFolder", label: t("tree.newFolder"), onSelect: () => emit("newFolder") },
+    { id: "importFiles", label: t("tree.importFiles"), onSelect: () => emit("importFiles") },
   ];
 }
 
 function onContextMenu(e: MouseEvent): void {
   const cell = (e.target as HTMLElement).closest<HTMLElement>(".grid-cell");
   const photo = cell?.dataset.index === undefined ? null : ordered.value[Number(cell.dataset.index)];
-  if (!photo || !cell) {
-    menu.value = { x: e.clientX, y: e.clientY, items: emptyMenu() };
-    return;
-  }
+  if (!photo || !cell) return menu.openFromEvent(e, emptyMenu());
   // Right-clicking outside the selection acts on what was clicked, as in a
   // file manager; inside it, the menu keeps the whole selection.
   if (!props.selectedIds.has(photo.id)) selectOnly(Number(cell.dataset.index));
-  menu.value = { x: e.clientX, y: e.clientY, items: cellMenu(photo) };
-}
-
-function onMenuSelect(id: string): void {
-  if (id.startsWith("open:")) return emit("open", id.slice(5));
-  if (id.startsWith("move:")) return emit("move", selection(), Number(id.slice(5)));
-  if (id.startsWith("copySettings:")) return emit("copySettings", id.slice(13));
-  if (id === "pasteSettings") return emit("pasteSettings", selection());
-  if (id === "export") return emit("export", selection());
-  switch (id) {
-    case "rename": {
-      const only = selection();
-      if (only.length === 1) renamingId.value = only[0];
-      return;
-    }
-    case "selectAll":
-      for (const p of ordered.value) props.selectedIds.add(p.id);
-      return;
-    case "invert": return invertSelection();
-    case "clear": return props.selectedIds.clear();
-    case "remove": return emit("remove", selection());
-    case "newFolder": return emit("newFolder");
-    case "importFiles": return emit("importFiles");
-    default:
-  }
-}
-
-function onMenuClose(): void {
-  menu.value = null;
-  container.value?.focus(); // the menu had the keyboard; the grid wants it back
+  menu.openFromEvent(e, cellMenu(photo));
 }
 
 // Reserves the thumbnail's box before it loads. Only the camera's thumbnail
@@ -561,7 +532,7 @@ function aspectStyle(p: Photo): Record<string, string> | undefined {
 
 <template>
   <div class="photo-grid" ref="container" tabindex="0" @keydown="onKeyDown" @pointerdown="onPointerDown"
-    @contextmenu.prevent="onContextMenu">
+    @contextmenu="onContextMenu">
     <div v-if="!sections.length || !ordered.length" class="grid-empty">
       <span>{{ loading ? t('grid.loading') : t('grid.empty') }}</span>
     </div>
@@ -594,6 +565,5 @@ function aspectStyle(p: Photo): Record<string, string> | undefined {
       </template>
       <div v-show="marquee" ref="marqueeEl" class="grid-marquee" />
     </div>
-    <ContextMenu :menu="menu" @select="onMenuSelect" @close="onMenuClose" />
   </div>
 </template>

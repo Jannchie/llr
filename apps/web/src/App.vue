@@ -33,7 +33,7 @@ import { buildSections, GROUP_KEYS, SORT_KEYS, type GroupKey, type SortKey } fro
 import { pathOf, type FolderNode } from "./catalogTree";
 import { t, locale, setLocale, LOCALES, type MessageKey } from "./i18n";
 import SliderRow from "./components/SliderRow.vue";
-import SelectMenu from "./components/SelectMenu.vue";
+import { RMenuHost, RSelect, useMenu } from "@roku-ui/vue";
 import Filmstrip from "./components/Filmstrip.vue";
 import GroupNav from "./components/GroupNav.vue";
 import FolderTree from "./components/FolderTree.vue";
@@ -461,7 +461,7 @@ function maskTintTrack(key: MaskSliderKey, adjust: MaskAdjust): string | undefin
   return WB_TRACK[key as RecipeKey];
 }
 // The Add menu: presets first (the common cases), then a bare component of
-// each type. Its model never matches an option, so it always reads "Add…".
+// each type. A menu of actions under its button (openAddMenu).
 const maskAddOptions = computed(() => [
   ...(Object.keys(MASK_PRESETS) as MaskPresetName[]).map(k => ({ value: k, label: t(`mask.preset.${k}`) })),
   ...MASK_TYPES.map(k => ({ value: k, label: t(`mask.type.${k}`) })),
@@ -489,6 +489,11 @@ function removeMask(id: string): void {
 function addComponent(type: string): void {
   const g = selectedGroup.value;
   if (g && g.components.length < MASK_COMPS) g.components.push(defaultComponent(type as MaskType));
+}
+
+const menu = useMenu();
+function openAddMenu(e: MouseEvent, options: readonly { value: string; label: string }[], add: (key: string) => void): void {
+  menu.openFromAnchor(e.currentTarget as HTMLElement, options.map(o => ({ id: o.value, label: o.label, onSelect: () => add(o.value) })));
 }
 function resetMasks(): void { masks.splice(0); selectedMask.value = null; }
 
@@ -1306,6 +1311,21 @@ const exifOptions = computed(() => [
   { value: 0, label: t("exif.full") },
   { value: 1, label: t("exif.private") },
 ]);
+// RSelect's values are strings; these settings are numbers. The options and
+// the model go through text at the select and back to a number at the setting.
+const textOptions = (opts: readonly { value: number; label: string }[]) => opts.map(o => ({ value: String(o.value), label: o.label }));
+type NumericSetting = "displayGamut" | "exportLongEdge" | "exportQuality" | "exportGamut" | "exportStripPrivate";
+const settingAsText = (key: NumericSetting) => computed({
+  get: () => String(viewSettings[key]),
+  set: (v: string) => { viewSettings[key] = Number(v); },
+});
+const settingText = reactive({
+  displayGamut: settingAsText("displayGamut"),
+  exportLongEdge: settingAsText("exportLongEdge"),
+  exportQuality: settingAsText("exportQuality"),
+  exportGamut: settingAsText("exportGamut"),
+  exportStripPrivate: settingAsText("exportStripPrivate"),
+});
 
 // Mirror the worker's choice into the picker. There is no "auto" entry: the
 // style the metadata resolved to is simply the selected one, so the control
@@ -3858,23 +3878,23 @@ const vWheelAdjust = {
           :aria-selected="libraryView === 'develop'" :disabled="!activeSource" @click="setView('develop')">{{ t('view.develop') }}</button>
       </div>
       <div class="topbar-actions">
-        <button class="icon-btn" :disabled="!canUndo" @click="undo" :title="t('action.undo')" :aria-label="t('aria.undo')">
+        <button class="tool-btn" :disabled="!canUndo" @click="undo" :title="t('action.undo')" :aria-label="t('aria.undo')">
           <JIcon :icon="IconUndo" />
         </button>
-        <button class="icon-btn" :disabled="!canRedo" @click="redo" :title="t('action.redo')" :aria-label="t('aria.redo')">
+        <button class="tool-btn" :disabled="!canRedo" @click="redo" :title="t('action.redo')" :aria-label="t('aria.redo')">
           <JIcon :icon="IconRedo" />
         </button>
-        <button class="icon-btn" :class="{ 'is-on': showOriginal }" :disabled="!activeSource || cropMode"
+        <button class="tool-btn" :class="{ 'is-on': showOriginal }" :disabled="!activeSource || cropMode"
           @mousedown="startCompare" @mouseup="endCompare" @mouseleave="endCompare"
           @touchstart.prevent="startCompare" @touchend.prevent="endCompare" @touchcancel="endCompare"
           :title="t('action.compareOriginal')" :aria-label="t('aria.compareOriginal')">
           <JIcon :icon="IconCompare" />
         </button>
-        <button class="icon-btn" :disabled="!anyEdited" @click="resetRecipe"
+        <button class="tool-btn" :disabled="!anyEdited" @click="resetRecipe"
           :title="t('action.resetAll')" :aria-label="t('action.resetAll')">
           <JIcon :icon="IconReset" />
         </button>
-        <button class="icon-btn" :class="{ 'is-on': showEmbedded }" :disabled="!activeSource || cropMode || !embeddedSrc"
+        <button class="tool-btn" :class="{ 'is-on': showEmbedded }" :disabled="!activeSource || cropMode || !embeddedSrc"
           @mousedown="startCompareEmbedded" @mouseup="endCompareEmbedded" @mouseleave="endCompareEmbedded"
           @touchstart.prevent="startCompareEmbedded" @touchend.prevent="endCompareEmbedded" @touchcancel="endCompareEmbedded"
           :title="t('action.compareJpeg')" :aria-label="t('aria.compareJpeg')">
@@ -3926,14 +3946,14 @@ const vWheelAdjust = {
         <span class="library-count">{{ t('library.count', { n: folderPhotos.length }) }}</span>
         <span class="library-gap" />
         <div class="library-tools" role="group" :aria-label="t('view.library')">
-          <SelectMenu icon="sort" :model-value="sortKey" :options="sortOptions"
-            :title="sortControlLabel" :aria-label="sortControlLabel" @update:model-value="setSort" />
-          <button class="icon-btn library-dir" type="button" :title="sortDir === 'asc' ? t('library.asc') : t('library.desc')"
+          <RSelect :model-value="sortKey" :options="sortOptions" size="sm" align="end"
+            :title="sortControlLabel" :label="sortControlLabel" @update:model-value="v => v && setSort(v)" />
+          <button class="tool-btn library-dir" type="button" :title="sortDir === 'asc' ? t('library.asc') : t('library.desc')"
             :aria-label="sortDir === 'asc' ? t('library.asc') : t('library.desc')" @click="toggleSortDir">
             <JIcon :icon="sortDir === 'asc' ? IconSortAscending : IconSortDescending" />
           </button>
-          <SelectMenu icon="group" :model-value="groupKey" :options="groupOptions"
-            :title="groupControlLabel" :aria-label="groupControlLabel" @update:model-value="setGroup" />
+          <RSelect :model-value="groupKey" :options="groupOptions" size="sm" align="end"
+            :title="groupControlLabel" :label="groupControlLabel" @update:model-value="v => v && setGroup(v)" />
         </div>
       </div>
       <PhotoGrid ref="photoGrid" v-show="libraryView === 'library'" :sections="library.sections" :grouped="library.grouped" :active-id="activeId"
@@ -3950,7 +3970,7 @@ const vWheelAdjust = {
         @mouseleave="stopPan"
         @dblclick="onDoubleClick"
         :class="{ 'is-grabbing': isPanning, 'is-grab': spaceHeld && !isPanning }">
-        <div class="dropzone" v-show="!activeSource && !importing" @click="pickFiles">
+        <div class="drop-target" v-show="!activeSource && !importing" @click="pickFiles">
           <div class="dropzone-inner">
             <JIcon class="dropzone-icon" :icon="IconImage" weight="light" />
             <p class="dropzone-title">{{ t('dropzone.title') }}</p>
@@ -3959,7 +3979,7 @@ const vWheelAdjust = {
           </div>
         </div>
         <div v-show="importing && !activeSource" class="preview-loading">
-          <span class="spinner spinner-lg" aria-hidden="true" />
+          <span class="spin-ring spinner-lg" aria-hidden="true" />
           <span>{{ t('status.importing') }}</span>
         </div>
         <!-- Sized and placed by the render window, which zoomed in covers only
@@ -3983,7 +4003,7 @@ const vWheelAdjust = {
         </div>
         <div v-show="activeSource && (isDecoding || importingFirst)"
           class="viewport-busy" aria-live="polite">
-          <span class="spinner" aria-hidden="true" />
+          <span class="spin-ring" aria-hidden="true" />
           <span>{{ isDecoding ? t('status.decoding') : t('status.importing') }}</span>
         </div>
         <!-- Space passes the pointer through to the viewport so drags pan. -->
@@ -4024,7 +4044,7 @@ const vWheelAdjust = {
           <!-- crop edges: two horizontals and two verticals running out past
                the viewport rather than a closed frame; each line is its edge's
                grip, the crossings are the corner grips. -->
-          <g :class="{ 'is-dragging': activeCropHandle != null }">
+          <g :class="{ 'is-grabbed': activeCropHandle != null }">
             <template v-for="e in cropGrips.edges" :key="e.key">
               <line class="crop-edge" :class="{ 'is-hot': e.hot }"
                 :x1="e.line.x1" :y1="e.line.y1" :x2="e.line.x2" :y2="e.line.y2" :stroke-width="1 * ofPerScreen" />
@@ -4177,11 +4197,11 @@ const vWheelAdjust = {
             <span class="status-value">{{ t('grid.selected', { n: selectedIds.size }) }}</span>
           </div>
           <div class="status-cell" v-if="exportProgress">
-            <span class="spinner" aria-hidden="true" />
+            <span class="spin-ring" aria-hidden="true" />
             <span class="status-value">{{ t('status.exportProgress', { done: exportProgress.done, total: exportProgress.total }) }}</span>
           </div>
           <div class="status-cell" v-if="importProgress">
-            <span class="spinner" aria-hidden="true" />
+            <span class="spin-ring" aria-hidden="true" />
             <span class="status-value">{{ t('status.importProgress', { done: importProgress.done, total: importProgress.total }) }}</span>
           </div>
           <!-- Stays for as long as an edit has not reached the server: the
@@ -4207,16 +4227,16 @@ const vWheelAdjust = {
       <canvas ref="histoCanvasRef" class="histogram" v-show="activeSource" />
       <!-- The chat fills the rail on its own: its log scrolls and its composer
            stays put, which the shared panel scroller cannot give it. -->
-      <section class="rail-panels chat" v-if="editTab === 'assistant'">
+      <section class="rail-panels chat-pane" v-if="editTab === 'assistant'">
         <header class="panel-head chat-head">
           <span>{{ t('panel.assistant') }}</span>
           <!-- What the conversation has cost so far: written out, since an
                agent's spend is otherwise only visible on the provider's bill. -->
           <span v-if="chatSpent > 0" class="chat-spent" :title="t('chat.spent')">{{ costText(chatSpent) }}</span>
-          <button class="icon-btn chat-gear" type="button" :title="t('models.title')" :aria-label="t('models.title')" @click="modelSettingsOpen = true">
+          <button class="tool-btn chat-gear" type="button" :title="t('models.title')" :aria-label="t('models.title')" @click="modelSettingsOpen = true">
             <JIcon :icon="IconSettings" />
           </button>
-          <button class="icon-btn chat-gear" type="button" :disabled="!chatEntries.length || chatBusy" :title="t('chat.clear')" :aria-label="t('chat.clear')" @click="resetChat"><JIcon :icon="IconBroom" /></button>
+          <button class="tool-btn chat-gear" type="button" :disabled="!chatEntries.length || chatBusy" :title="t('chat.clear')" :aria-label="t('chat.clear')" @click="resetChat"><JIcon :icon="IconBroom" /></button>
         </header>
         <ModelSettings :open="modelSettingsOpen" :models="chatModels" :catalog="chatCatalog" :set-key="setChatKey"
           @update:models="v => chatModels = v" @close="modelSettingsOpen = false" />
@@ -4288,9 +4308,9 @@ const vWheelAdjust = {
           <!-- Which model, and how long it thinks, are decided while writing the
                prompt — so they sit with it. -->
           <div class="chat-compose-row">
-            <SelectMenu v-model="chatModel" :options="chatModelOptions" :disabled="chatBusy"
-              :aria-label="t('models.title')" :placeholder="t('models.none')" />
-            <SelectMenu v-model="chatThinking" :options="chatThinkingOptions" :disabled="chatBusy" :aria-label="t('chat.thinking')" />
+            <RSelect v-model="chatModel" :options="chatModelOptions" :disabled="chatBusy" size="sm"
+              :label="t('models.title')" :placeholder="t('models.none')" />
+            <RSelect v-model="chatThinking" :options="chatThinkingOptions" :disabled="chatBusy" size="sm" :label="t('chat.thinking')" />
             <button v-if="chatBusy" type="button" class="chat-send is-stop" :title="t('chat.stop')" :aria-label="t('chat.stop')" @click="abortChat">
               <JIcon :icon="IconStop" />
             </button>
@@ -4304,7 +4324,7 @@ const vWheelAdjust = {
       <div class="rail-scroll" v-else>
       <div class="rail-panels">
 
-      <section class="panel crop-panel" v-if="activeSource && cropMode">
+      <section class="rail-panel crop-panel" v-if="activeSource && cropMode">
         <header class="panel-head">
           <span>{{ t('panel.crop') }}</span>
           <button class="ghost ghost-icon" type="button" :title="t('common.reset')" :aria-label="t('common.reset')" @click="resetCrop"><JIcon :icon="IconReset" /></button>
@@ -4312,8 +4332,8 @@ const vWheelAdjust = {
         <div class="control-row">
           <label class="control-label">{{ t('crop.aspect') }}</label>
           <div class="crop-aspect">
-            <SelectMenu :model-value="customAspect ? 'custom' : cropAspect" :options="aspectOptions"
-              :aria-label="t('crop.aspect')" @update:model-value="selectAspect" />
+            <RSelect size="sm" :model-value="customAspect ? 'custom' : cropAspect" :options="aspectOptions" wide
+              :label="t('crop.aspect')" @update:model-value="v => v && selectAspect(v)" />
             <button class="icon-mini" type="button" :title="t('crop.swap')" @click="swapAspect" :aria-label="t('aria.swapAspect')">
               <JIcon :icon="IconArrowsLeftRight" />
             </button>
@@ -4331,8 +4351,8 @@ const vWheelAdjust = {
         </div>
         <div class="control-row">
           <label class="control-label">{{ t('crop.guide') }}</label>
-          <SelectMenu :model-value="cropGuide" :options="guideOptions" :aria-label="t('crop.guide')"
-            :title="t('crop.guideHint')" @update:model-value="setCropGuide" />
+          <RSelect size="sm" :model-value="cropGuide" :options="guideOptions" :label="t('crop.guide')" wide
+            :title="t('crop.guideHint')" @update:model-value="v => v && setCropGuide(v)" />
         </div>
         <SliderRow :model-value="Number(crop.angle.toFixed(2))" @update:model-value="setAngle"
           :label="t('crop.angle')" :min="-45" :max="45" :step="0.01" />
@@ -4377,7 +4397,7 @@ const vWheelAdjust = {
         <button type="button" class="crop-done" @click="exitCropMode"><JIcon :icon="IconCheck" />{{ t('crop.done') }}</button>
       </section>
 
-      <section class="panel" v-if="editTab === 'recipes' && activeSource">
+      <section class="rail-panel" v-if="editTab === 'recipes' && activeSource">
         <header class="panel-head">
           <span>{{ t('panel.recipes') }}</span>
           <span class="recipe-actions">
@@ -4401,7 +4421,7 @@ const vWheelAdjust = {
         </ol>
         <p class="control-note">{{ t('recipe.hint') }}</p>
       </section>
-      <section class="panel history-panel" v-if="editTab === 'history'">
+      <section class="rail-panel history-panel" v-if="editTab === 'history'">
         <header class="panel-head">
           <span>{{ t('panel.history') }}</span>
           <span class="panel-hint">{{ t('history.count', { n: history.length }) }}</span>
@@ -4421,18 +4441,18 @@ const vWheelAdjust = {
           </li>
         </ol>
       </section>
-      <section class="panel" v-if="editTab === 'settings'">
+      <section class="rail-panel" v-if="editTab === 'settings'">
         <header class="panel-head">
           <span>{{ t('panel.settings') }}</span>
         </header>
         <div class="control-row">
           <label class="control-label">{{ t('settings.language') }}</label>
-          <SelectMenu :model-value="locale" :options="LOCALES" :aria-label="t('settings.language')"
-            @update:model-value="setLocale" />
+          <RSelect size="sm" :model-value="locale" :options="LOCALES" :label="t('settings.language')" wide
+            @update:model-value="v => v && setLocale(v)" />
         </div>
         <div class="control-row" v-if="activeSource && isRawSource">
           <label class="control-label" :title="t('settings.engineHint')">{{ t('settings.engine') }}</label>
-          <SelectMenu v-model="profileId" :options="engineOptions" :aria-label="t('settings.engine')" />
+          <RSelect size="sm" v-model="profileId" :options="engineOptions" :label="t('settings.engine')" wide />
         </div>
         <!-- The look itself is picked in the Creative Look panel, next to the
              tweaks it belongs with and the reset that returns both to as-shot. -->
@@ -4441,47 +4461,47 @@ const vWheelAdjust = {
         </p>
         <div class="control-row" v-if="activeSource && isRawSource && usingDcp && dcpStyles.length">
           <label class="control-label">{{ t('settings.dcp') }}</label>
-          <SelectMenu v-model="dcpCode" :options="dcpOptions" :aria-label="t('settings.dcp')" />
+          <RSelect size="sm" v-model="dcpCode" :options="dcpOptions" :label="t('settings.dcp')" wide />
         </div>
         <div class="control-row" v-if="activeSource && isRawSource && usingDcp && hasCameraMatch">
           <label class="control-label" for="camera-match" :title="t('settings.cameraMatchHint')">{{ t('settings.cameraMatch') }}</label>
-          <label class="switch">
+          <label class="toggle-switch">
             <input id="camera-match" type="checkbox" v-model="cameraMatch" />
             <span class="switch-track"><span class="switch-thumb" /></span>
           </label>
         </div>
         <div class="control-row" v-if="activeSource && p3Supported">
           <label class="control-label">{{ t('settings.display') }}</label>
-          <SelectMenu v-model="viewSettings.displayGamut" :options="gamutOptions"
-            :aria-label="t('settings.display')" />
+          <RSelect size="sm" v-model="settingText.displayGamut" :options="textOptions(gamutOptions)"
+            :label="t('settings.display')" wide />
         </div>
         <!-- The file an export writes. Its colour space is asked for here and
              not taken from the display setting above: that one is about this
              screen. -->
         <div class="control-row">
           <label class="control-label">{{ t('settings.exportSize') }}</label>
-          <SelectMenu v-model="viewSettings.exportLongEdge" :options="exportSizeOptions" :aria-label="t('settings.exportSize')" />
+          <RSelect size="sm" v-model="settingText.exportLongEdge" :options="textOptions(exportSizeOptions)" :label="t('settings.exportSize')" wide />
         </div>
         <div class="control-row">
           <label class="control-label" :title="t('export.qualityHint')">{{ t('settings.exportQuality') }}</label>
-          <SelectMenu v-model="viewSettings.exportQuality" :options="exportQualityOptions" :title="t('export.qualityHint')"
-            :aria-label="t('settings.exportQuality')" />
+          <RSelect size="sm" v-model="settingText.exportQuality" :options="textOptions(exportQualityOptions)" :title="t('export.qualityHint')"
+            :label="t('settings.exportQuality')" wide />
         </div>
         <div class="control-row" v-if="p3Supported">
           <label class="control-label" :title="t('export.gamutHint')">{{ t('settings.exportGamut') }}</label>
-          <SelectMenu v-model="viewSettings.exportGamut" :options="gamutOptions" :title="t('export.gamutHint')"
-            :aria-label="t('settings.exportGamut')" />
+          <RSelect size="sm" v-model="settingText.exportGamut" :options="textOptions(gamutOptions)" :title="t('export.gamutHint')"
+            :label="t('settings.exportGamut')" wide />
         </div>
         <div class="control-row" v-if="activeSource">
           <label class="control-label">{{ t('settings.exportExif') }}</label>
-          <SelectMenu v-model="viewSettings.exportStripPrivate" :options="exifOptions" :title="t('exif.hint')"
-            :aria-label="t('settings.exportExif')" />
+          <RSelect size="sm" v-model="settingText.exportStripPrivate" :options="textOptions(exifOptions)" :title="t('exif.hint')"
+            :label="t('settings.exportExif')" wide />
         </div>
       </section>
       <!-- The shot's in-camera Creative Look tweaks. Its own panel because these
            are Sony's stages, not ours: they start at what the body recorded and
            reset back to it, which is why they cannot share the Tone panel. -->
-      <section class="panel" v-if="editTab === 'look' && lookAsShot" :class="{ 'is-off': isBypassed('look') }">
+      <section class="rail-panel" v-if="editTab === 'look' && lookAsShot" :class="{ 'is-off': isBypassed('look') }">
         <header class="panel-head">
           <span class="panel-title">
             <button type="button" class="panel-switch" :class="{ 'is-on': !isBypassed('look') }"
@@ -4496,8 +4516,8 @@ const vWheelAdjust = {
              hue-segmented matrix, so only the curve and chroma terms change. -->
         <div v-if="availableLooks.length > 1" class="control-row">
           <label class="control-label" for="look-style">{{ t('settings.creativeLook') }}</label>
-          <SelectMenu id="look-style" :model-value="effectiveLookStyle" :options="lookOptions"
-            @update:model-value="setLookStyle" />
+          <RSelect size="sm" id="look-style" :model-value="effectiveLookStyle" :options="lookOptions" :label="t('settings.creativeLook')" wide
+            @update:model-value="v => v && setLookStyle(v)" />
         </div>
         <!-- Say so when the look is not in the RAW. The curve is exact; the
              chroma is another body's, and that is worth admitting on screen. -->
@@ -4509,7 +4529,7 @@ const vWheelAdjust = {
         <div class="control-row" v-if="activeProfileKind === 'sony'">
           <label class="control-label" for="sony-advanced-colour"
             :title="t('look.advancedColourHint')">{{ t('look.advancedColour') }}</label>
-          <label class="switch">
+          <label class="toggle-switch">
             <input id="sony-advanced-colour" type="checkbox" v-model="sonyAdvancedColour" />
             <span class="switch-track"><span class="switch-thumb" /></span>
           </label>
@@ -4521,7 +4541,7 @@ const vWheelAdjust = {
         <div class="control-row" v-if="activeProfileKind === 'sony' && hasSonyCameraMatch">
           <label class="control-label" for="sony-camera-match"
             :title="t('look.cameraMatchHint')">{{ t('look.cameraMatch') }}</label>
-          <label class="switch">
+          <label class="toggle-switch">
             <input id="sony-camera-match" type="checkbox" v-model="sonyCameraMatch" />
             <span class="switch-track"><span class="switch-thumb" /></span>
           </label>
@@ -4574,7 +4594,7 @@ const vWheelAdjust = {
           <p class="control-note" v-else-if="droMode === 'level'">{{ t('look.droLevelHint') }}</p>
         </template>
       </section>
-      <section v-for="group in tabGroups" :key="group.title" class="panel" :class="{ 'is-off': isBypassed(group.title) }">
+      <section v-for="group in tabGroups" :key="group.title" class="rail-panel" :class="{ 'is-off': isBypassed(group.title) }">
         <header class="panel-head">
           <span class="panel-title">
             <button type="button" class="panel-switch" :class="{ 'is-on': !isBypassed(group.title) }"
@@ -4601,14 +4621,14 @@ const vWheelAdjust = {
         </template>
       </section>
 
-      <section class="panel" v-if="editTab === 'detail' && activeSource && isRawSource">
+      <section class="rail-panel" v-if="editTab === 'detail' && activeSource && isRawSource">
         <header class="panel-head">
           <span>{{ t('panel.detail') }}</span>
           <span v-if="denoiseBusy" class="panel-hint">{{ t('detail.denoising') }}</span>
         </header>
         <div class="control-row">
           <label class="control-label" for="denoise-on">{{ t('detail.denoise') }}</label>
-          <label class="switch">
+          <label class="toggle-switch">
             <input id="denoise-on" type="checkbox" v-model="denoise.enabled" />
             <span class="switch-track"><span class="switch-thumb" /></span>
           </label>
@@ -4619,7 +4639,7 @@ const vWheelAdjust = {
              is the sliders at 50, so the sliders stand and reset is Auto. -->
         <div class="control-row" v-if="!sonyDenoiser" v-show="denoise.enabled" style="margin-top: 6px;">
           <label class="control-label" for="denoise-auto">{{ t('detail.denoiseAuto') }}</label>
-          <label class="switch">
+          <label class="toggle-switch">
             <input id="denoise-auto" type="checkbox" v-model="denoise.auto" />
             <span class="switch-track"><span class="switch-thumb" /></span>
           </label>
@@ -4644,7 +4664,7 @@ const vWheelAdjust = {
           :label="t('detail.edgeNr')" input-id="denoise-edge" :min="0" :max="100" :reset-value="DENOISE_DEFAULT_EDGE" />
       </section>
 
-      <section class="panel" v-if="editTab === 'color' && activeSource" :class="{ 'is-off': isBypassed('hsl') }">
+      <section class="rail-panel" v-if="editTab === 'color' && activeSource" :class="{ 'is-off': isBypassed('hsl') }">
         <header class="panel-head">
           <span class="panel-title">
             <button type="button" class="panel-switch" :class="{ 'is-on': !isBypassed('hsl') }"
@@ -4665,7 +4685,7 @@ const vWheelAdjust = {
           :min="-100" :max="100" show-modified />
       </section>
 
-      <section class="panel" v-if="editTab === 'color' && activeSource" :class="{ 'is-off': isBypassed('grading') }">
+      <section class="rail-panel" v-if="editTab === 'color' && activeSource" :class="{ 'is-off': isBypassed('grading') }">
         <header class="panel-head">
           <span class="panel-title">
             <button type="button" class="panel-switch" :class="{ 'is-on': !isBypassed('grading') }"
@@ -4689,7 +4709,7 @@ const vWheelAdjust = {
         <SliderRow v-model="grading.balance" :label="t('grading.balance')" :min="-100" :max="100" />
       </section>
 
-      <section class="panel" v-if="editTab === 'light' && activeSource" :class="{ 'is-off': isBypassed('curve') }">
+      <section class="rail-panel" v-if="editTab === 'light' && activeSource" :class="{ 'is-off': isBypassed('curve') }">
         <header class="panel-head">
           <span class="panel-title">
             <button type="button" class="panel-switch" :class="{ 'is-on': !isBypassed('curve') }"
@@ -4744,7 +4764,7 @@ const vWheelAdjust = {
 
       <!-- Erase: brush size, the stroke list (hover shows a stroke on the
            canvas), and why erase cannot run here when it cannot. -->
-      <section class="panel" v-if="editTab === 'erase' && activeSource">
+      <section class="rail-panel" v-if="editTab === 'erase' && activeSource">
         <header class="panel-head">
           <span class="panel-title">
             {{ t('panel.erase') }}
@@ -4773,7 +4793,7 @@ const vWheelAdjust = {
         </div>
         <div class="control-row">
           <label class="control-label" for="erase-strokes">{{ t('erase.showStrokes') }}</label>
-          <label class="switch">
+          <label class="toggle-switch">
             <input id="erase-strokes" type="checkbox" v-model="eraseShowStrokes" />
             <span class="switch-track"><span class="switch-thumb" /></span>
           </label>
@@ -4799,7 +4819,7 @@ const vWheelAdjust = {
         </ol>
       </section>
 
-      <section class="panel" v-if="editTab === 'liquify' && activeSource">
+      <section class="rail-panel" v-if="editTab === 'liquify' && activeSource">
         <header class="panel-head">
           <span class="panel-title">
             {{ t('panel.liquify') }}
@@ -4821,7 +4841,7 @@ const vWheelAdjust = {
       </section>
 
       <!-- Relight: global light controls, then the rig (click the image to add). -->
-      <section class="panel" v-if="editTab === 'relight' && activeSource">
+      <section class="rail-panel" v-if="editTab === 'relight' && activeSource">
         <header class="panel-head">
           <span class="panel-title">
             {{ t('panel.relight') }}
@@ -4871,7 +4891,7 @@ const vWheelAdjust = {
 
       <!-- Masks: the group list, then the selected group's components, the
            matte-preview switch and its local sliders (rendering/masks.ts). -->
-      <section class="panel" v-if="editTab === 'masks' && activeSource" :class="{ 'is-off': isBypassed('masks') }">
+      <section class="rail-panel" v-if="editTab === 'masks' && activeSource" :class="{ 'is-off': isBypassed('masks') }">
         <header class="panel-head">
           <span class="panel-title">
             <button type="button" class="panel-switch" :class="{ 'is-on': !isBypassed('masks') }"
@@ -4891,7 +4911,7 @@ const vWheelAdjust = {
               <input class="mask-name" type="text" :value="maskLabel(g)" :aria-label="t('mask.rename')" spellcheck="false"
                 @change="g.name = ($event.target as HTMLInputElement).value.trim() || undefined"
                 @keydown.enter="($event.target as HTMLInputElement).blur()" @keydown.stop />
-              <label class="switch" :title="t('mask.enable')" @click.stop>
+              <label class="toggle-switch" :title="t('mask.enable')" @click.stop>
                 <input type="checkbox" v-model="g.enabled" />
                 <span class="switch-track"><span class="switch-thumb" /></span>
               </label>
@@ -4906,8 +4926,8 @@ const vWheelAdjust = {
             <div class="mask-body" v-if="selectedMask === g.id">
             <div class="mask-sub-head">
               <span>{{ t('mask.components') }}</span>
-              <SelectMenu :model-value="''" :options="maskTypeOptions" :placeholder="t('mask.addComponent')"
-                :aria-label="t('mask.addComponent')" :disabled="g.components.length >= MASK_COMPS" @update:model-value="addComponent" />
+              <button type="button" class="btn btn--sm mask-add" aria-haspopup="menu" :disabled="g.components.length >= MASK_COMPS"
+                @click="openAddMenu($event, maskTypeOptions, addComponent)">{{ t('mask.addComponent') }}</button>
             </div>
             <div v-for="(c, i) in g.components" :key="i" class="mask-comp">
               <div class="mask-comp-head">
@@ -4967,7 +4987,7 @@ const vWheelAdjust = {
 
             <div class="control-row mask-overlay-row">
               <label class="control-label" for="mask-overlay">{{ t('mask.overlay') }}</label>
-              <label class="switch">
+              <label class="toggle-switch">
                 <input id="mask-overlay" type="checkbox" v-model="maskPreview" />
                 <span class="switch-track"><span class="switch-thumb" /></span>
               </label>
@@ -4978,8 +4998,8 @@ const vWheelAdjust = {
             </div>
           </li>
         </ol>
-        <SelectMenu :model-value="''" :options="maskAddOptions" :placeholder="t('mask.add')"
-          :aria-label="t('mask.add')" :disabled="masks.length >= MASK_GROUPS" @update:model-value="addMask" />
+        <button type="button" class="btn btn--sm mask-add" aria-haspopup="menu" :disabled="masks.length >= MASK_GROUPS"
+          @click="openAddMenu($event, maskAddOptions, addMask)">{{ t('mask.add') }}</button>
       </section>
       </div>
       </div>
@@ -5049,5 +5069,7 @@ const vWheelAdjust = {
         {{ errorMessage }}
       </div>
     </transition>
+    <!-- Draws every menu opened with useMenu() (the grid's right-click menu). -->
+    <RMenuHost />
   </div>
 </template>

@@ -54,6 +54,9 @@ importers:
       '@jannchie/icons-vue':
         specifier: 0.9.0
         version: 0.9.0(@jannchie/icons@0.9.0)(vue@3.5.33(typescript@5.9.3))
+      '@roku-ui/vue':
+        specifier: 1.0.0-alpha.19
+        version: 1.0.0-alpha.19(vue@3.5.33(typescript@5.9.3))
       vue:
         specifier: ^3.5.13
         version: 3.5.33(typescript@5.9.3)
@@ -628,6 +631,19 @@ packages:
 
   '@protobufjs/utf8@1.1.2':
     resolution: {integrity: sha512-b1UQwcEZ4yCnMCD8DAL1VlbvBJE9/IX4FTIp7BG1xYpf29SLazLSrqUkj4w7Y5y7cCVP6E5tcqqcI0xemPkHug==}
+
+  '@roku-ui/vue@1.0.0-alpha.19':
+    resolution: {integrity: sha512-VKvxDavegX6HfJLVKEa6C+KJ6zVfIgd/9yowH7rFxiIucKcc5EuwBFJf2Z+Wga/Bh5evSh9yZ+uqop+VfK0vqA==}
+    hasBin: true
+    peerDependencies:
+      '@jannchie/iconify-json': '>=0.21.0'
+      unocss: '>=66.0.0'
+      vue: ^3.5.0
+    peerDependenciesMeta:
+      '@jannchie/iconify-json':
+        optional: true
+      unocss:
+        optional: true
 
   '@rollup/rollup-android-arm-eabi@4.60.2':
     resolution: {integrity: sha512-dnlp69efPPg6Uaw2dVqzWRfAWRnYVb1XJ8CyyhIbZeaq4CA5/mLeZ1IEt9QqQxmbdvagjLIm2ZL8BxXv5lH4Yw==}
@@ -2415,6 +2431,10 @@ snapshots:
   '@protobufjs/pool@1.1.0': {}
 
   '@protobufjs/utf8@1.1.2': {}
+
+  '@roku-ui/vue@1.0.0-alpha.19(vue@3.5.33(typescript@5.9.3))':
+    dependencies:
+      vue: 3.5.33(typescript@5.9.3)
 
   '@rollup/rollup-android-arm-eabi@4.60.2':
     optional: true
