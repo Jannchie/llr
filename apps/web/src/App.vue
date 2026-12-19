@@ -3587,7 +3587,9 @@ const OFFSCREEN_EDGE = 2048;
  * open one); with a `region`, only that window of it, like renderFrame.
  */
 async function renderSnapshot(id: string, settings: NormalizedSnapshot, maxEdge: number, { matte, region }: FrameView = {}): Promise<Blob> {
-  const plan = { ...await offscreenPlan(id, settings, matte), decode: { halfSize: true, maxSize: OFFSCREEN_EDGE } };
+  // The MCP renderer looks at the same photo again and again (view, compare's
+  // two sides, measure, the preview after an edit): its decodes are kept.
+  const plan = { ...await offscreenPlan(id, settings, matte), decode: { halfSize: true, maxSize: OFFSCREEN_EDGE, purpose: RENDERER ? "preview" as const : "export" as const } };
   return (await renderPlan(plan, { maxEdge, quality: 0.85, window: region })).blob;
 }
 
