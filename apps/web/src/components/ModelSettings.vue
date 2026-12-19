@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
+import { RCombobox, RDialog, RSelect, type ComboboxOption, type SelectOption } from "@roku-ui/vue";
 import { t } from "../i18n";
 import { modelKey, type ModelSpec, type ProviderCatalog } from "../composables/useAssistant";
-import ComboField, { type ComboOption } from "./ComboField.vue";
 import { IconAlertTriangle, IconPlus, IconX } from "@jannchie/icons";
 import { JIcon } from "@jannchie/icons-vue";
 
-// The assistant's model menu, edited in place. A native <dialog>: showModal()
-// gives the backdrop, focus trap and Escape for free. Both fields are pickers
-// that float their list over the dialog — what the API's registry holds is what
-// is worth offering, and the text stays editable so a model released after this
-// build can still be typed in. Below the menu, the keys its providers need.
+// The assistant's model menu, edited in place, in an RDialog (its lists float
+// over it, which a native modal <dialog> would cover). The provider is picked
+// from the API's registry; the id is a field that suggests what the registry
+// holds and still takes a model released after this build. Below the menu,
+// the keys its providers need.
 const props = defineProps<{
   open: boolean;
   models: ModelSpec[];
@@ -21,11 +21,10 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ (e: "update:models", v: ModelSpec[]): void; (e: "close"): void }>();
 
-const dialog = ref<HTMLDialogElement | null>(null);
 watch(() => props.open, open => {
-  if (open) dialog.value?.showModal(); else dialog.value?.close();
   // A key typed and not saved does not wait around in a closed dialog.
   if (!open) {
+    commitIds();
     for (const id of Object.keys(keyDrafts)) delete keyDrafts[id];
     keyError.value = null;
   }
@@ -33,16 +32,33 @@ watch(() => props.open, open => {
 
 const draft = ref<ModelSpec>({ provider: "openai", id: "" });
 
-// Without a catalog there is no list to judge a provider against, so the field
-// keeps whatever is typed instead of discarding it on blur.
-const providersKnown = computed(() => props.catalog !== null);
-const providerOptions = computed<ComboOption[]>(() => (props.catalog ?? []).map(p => ({
-  value: p.id, label: p.id, hint: p.hasKey ? "" : t("models.noKeyShort"),
-})));
+// The registry's providers, and whichever a row already names that it does not
+// list (the catalog has not arrived, or no longer serves it), so every row's
+// value is an option.
+const providerOptions = computed<SelectOption[]>(() => {
+  const known = (props.catalog ?? []).map(p => ({ value: p.id, label: p.id, note: p.hasKey ? undefined : t("models.noKeyShort") }));
+  const named = [...props.models.map(m => m.provider), draft.value.provider]
+    .filter((id, i, all) => id && all.indexOf(id) === i && !known.some(o => o.value === id));
+  return [...known, ...named.map(id => ({ value: id, label: id }))];
+});
 
-function idOptions(provider: string): ComboOption[] {
+function idOptions(provider: string): ComboboxOption[] {
   const models = props.catalog?.find(p => p.id === provider)?.models ?? [];
-  return models.map(m => ({ value: m.id, label: m.id, hint: m.name === m.id ? "" : m.name }));
+  return models.map(m => ({ value: m.id, note: m.name === m.id ? undefined : m.name }));
+}
+
+// What is typed into a row's id field, kept here until the field is left: the
+// menu (and the model the chat has chosen, which is keyed by it) changes once
+// per edit, not once per letter.
+const idDrafts = reactive<Record<number, string>>({});
+function commitId(i: number): void {
+  const typed = idDrafts[i];
+  delete idDrafts[i];
+  if (typed === undefined || !props.models[i]) return;
+  if (typed.trim() !== props.models[i].id) update(i, { id: typed.trim() });
+}
+function commitIds(): void {
+  for (const i of Object.keys(idDrafts)) commitId(Number(i));
 }
 
 // Unknown counts as fine: the catalog has not arrived, or the id is one the
@@ -123,28 +139,26 @@ async function saveKey(provider: string, key: string | null): Promise<void> {
 </script>
 
 <template>
-  <dialog ref="dialog" class="sheet" @close="emit('close')">
-    <header class="sheet-head">
-      <span>{{ t('models.title') }}</span>
-      <button class="ghost" type="button" @click="emit('close')">{{ t('common.done') }}</button>
-    </header>
+  <RDialog :open="open" :title="t('models.title')" :close-label="t('common.done')"
+    @update:open="v => { if (!v) emit('close'); }">
     <p class="control-note">{{ t('models.hint') }}</p>
     <div class="model-rows">
       <div v-for="(m, i) in models" :key="modelKey(m) + i" class="model-row" :class="{ 'no-key': !hasKey(m.provider) }">
-        <ComboField class="model-provider" :model-value="m.provider" :options="providerOptions"
-          :allow-custom="!providersKnown" :placeholder="t('models.provider')" :aria-label="t('models.provider')"
-          @update:model-value="v => setProvider(i, v)" />
-        <ComboField class="model-id" :model-value="m.id" :options="idOptions(m.provider)" :placeholder="t('models.id')"
-          :aria-label="t('models.id')" @update:model-value="v => update(i, { id: v })" />
+        <RSelect :model-value="m.provider" :options="providerOptions" wide size="sm"
+          :placeholder="t('models.provider')" :label="t('models.provider')"
+          @update:model-value="v => v && setProvider(i, v)" />
+        <RCombobox :model-value="idDrafts[i] ?? m.id" :options="idOptions(m.provider)" size="sm"
+          :placeholder="t('models.id')" :label="t('models.id')"
+          @update:model-value="v => idDrafts[i] = v" @blur="commitId(i)" @keydown.enter="commitId(i)" />
         <JIcon class="model-key" :icon="IconAlertTriangle" :title="t('models.noKey', { provider: m.provider })" v-if="!hasKey(m.provider)" />
         <button class="ghost model-remove" type="button" :aria-label="t('common.remove')" @click="remove(i)"><JIcon :icon="IconX" /></button>
       </div>
       <form class="model-row model-add" @submit.prevent="add">
-        <ComboField class="model-provider" :model-value="draft.provider" :options="providerOptions"
-          :allow-custom="!providersKnown" :placeholder="t('models.provider')" :aria-label="t('models.provider')"
-          @update:model-value="setDraftProvider" />
-        <ComboField class="model-id" :model-value="draft.id" :options="idOptions(draft.provider)"
-          :placeholder="t('models.id')" :aria-label="t('models.id')" @update:model-value="v => draft.id = v" />
+        <RSelect :model-value="draft.provider" :options="providerOptions" wide size="sm"
+          :placeholder="t('models.provider')" :label="t('models.provider')"
+          @update:model-value="v => v && setDraftProvider(v)" />
+        <RCombobox v-model="draft.id" :options="idOptions(draft.provider)" size="sm"
+          :placeholder="t('models.id')" :label="t('models.id')" />
         <button class="ghost ghost-icon" type="submit" :disabled="!draft.id.trim() || !draft.provider.trim()" :title="t('common.add')" :aria-label="t('common.add')"><JIcon :icon="IconPlus" /></button>
       </form>
     </div>
@@ -163,5 +177,5 @@ async function saveKey(provider: string, key: string | null): Promise<void> {
       </div>
       <p v-if="keyError" class="control-note is-warn" role="alert">{{ keyError }}</p>
     </template>
-  </dialog>
+  </RDialog>
 </template>

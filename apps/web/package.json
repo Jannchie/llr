@@ -17,6 +17,7 @@
     "@fadedown/vue": "0.7.0",
     "@jannchie/icons": "0.9.0",
     "@jannchie/icons-vue": "0.9.0",
+    "@roku-ui/vue": "1.0.0-alpha.19",
     "vue": "^3.5.13"
   },
   "devDependencies": {
