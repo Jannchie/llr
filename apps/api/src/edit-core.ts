@@ -24,6 +24,7 @@ export type EditCore = {
   normalizeSnapshot(s: unknown): Snapshot;
   frameFromMeta(meta: FrameMeta, name: string | undefined): Frame;
   describeSnapshot(s: Snapshot, f: Frame): unknown;
+  describeChanges(s: Snapshot, f: Frame): unknown;
   assistantEditOf(s: Snapshot, args: unknown, f: Frame): Snapshot;
   diffEdit(before: Snapshot, after: Snapshot, f?: Frame | null): Changes;
   maskAt(s: Snapshot, index?: unknown): { id: string } | null;

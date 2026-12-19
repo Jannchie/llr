@@ -195,7 +195,7 @@ export function sameSnapshotField(k: keyof Snapshot, a: Snapshot, b: Snapshot): 
   return eq(a[k], b[k]);
 }
 
-const eq = (a: unknown, b: unknown): boolean => a === b || JSON.stringify(a) === JSON.stringify(b);
+export const eq = (a: unknown, b: unknown): boolean => a === b || JSON.stringify(a) === JSON.stringify(b);
 
 /** Whether two snapshots are the same edit, field by field (sameSnapshotField). */
 export function sameSnapshot(a: Snapshot, b: Snapshot): boolean {

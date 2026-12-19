@@ -35,6 +35,28 @@ describe("edits changed on the server", () => {
     expect(probes).toBe(1);
   });
 
+  it("describes only what differs from a fresh edit unless asked for every field", async () => {
+    await service.mutate(photo, (s, f, c) => c.assistantEditOf(s, { sliders: { exposure: 0.6 }, hsl: { green: { sat: 8 } } }, f));
+    const c = await service.core();
+    const { snapshot, frame } = await service.read(photo);
+    const d = c.describeChanges(snapshot, frame) as Record<string, unknown> & { image: { orientedWidth: number; orientedHeight: number } };
+    expect(d.sliders).toEqual({ exposure: 0.6 });
+    expect(d.hsl).toEqual({ green: { hue: 0, sat: 8, lum: 0 } });
+    expect(d).not.toHaveProperty("curve");
+    expect(d).not.toHaveProperty("masks");
+    // At full size, not the probe's.
+    expect([d.image.orientedWidth, d.image.orientedHeight]).toEqual([7008, 4672]);
+    expect(JSON.stringify(d).length).toBeLessThan(JSON.stringify(c.describeSnapshot(snapshot, frame)).length / 3);
+  });
+
+  it("reports a mask change as one line per mask", async () => {
+    const face = { name: "face", components: [{ type: "radial", op: "add", cx: 0.5, cy: 0.4, rx: 0.1, ry: 0.1, angle: 0, feather: 50 }], adjust: { exposure: 0.3 } };
+    const r = await service.mutate(photo, (s, f, c) => c.assistantEditOf(s, { masks: [face] }, f));
+    expect(r.changed).toEqual({ "masks[0]": { from: null, to: expect.stringMatching(/^"face" radial\(cx 0\.5 cy 0\.4 .*feather 50\) → exposure 0\.3$/) } });
+    const r2 = await service.mutate(photo, (s, f, c) => c.assistantEditOf(s, { masks: [] }, f));
+    expect(r2.changed).toEqual({ "masks[0]": { from: expect.stringContaining("\"face\""), to: null } });
+  });
+
   it("makes set_edit one history step, saved, with the tabs asked first and told after", async () => {
     const r = await service.mutate(photo, (s, f, c) => c.assistantEditOf(s, { sliders: { exposure: 0.6, contrast: 20 } }, f));
     expect(r.changed).toEqual({ exposure: { from: 0, to: 0.6 }, contrast: { from: 0, to: 20 } });
