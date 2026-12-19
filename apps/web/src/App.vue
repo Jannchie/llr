@@ -58,7 +58,8 @@ import { useModelStatus } from "./composables/useModelStatus";
 import { activityOf, decodingFor, IDLE, type DecodeCause, type DecodeState } from "./activity";
 import { ROOT_FOLDER_ID, useCatalog } from "./composables/useCatalog";
 import { useHistogram } from "./composables/useHistogram";
-import { renderPlan, useExport, type ExportFile, type ExportPlan } from "./composables/useExport";
+import { finishedJpeg, renderPlan, useExport, type ExportFile, type ExportPlan } from "./composables/useExport";
+import { useMcpBridge, type McpBrowserTool } from "./composables/useMcpBridge";
 import { useAssistant, modelKey, THINKING_LEVELS, type AssistantTool, type ToolContent, type TurnUsage } from "./composables/useAssistant";
 import { binImageThrough, binRgba, measureHint, measureHistogram, measurePixels } from "./rendering/histogram";
 import { REGION_MIN, parseRegion, regionPixels, samplePoints, type PointSample, type Region } from "./assistantRegion";
@@ -1293,7 +1294,7 @@ const {
   selectSource, openPhoto, setView,
   selectFolder, toggleExpanded, createFolder, renameFolder, moveFolder, deleteFolder,
   removePhotos, pendingRemoval, undoRemoval, renamePhoto, movePhotos, importFiles, importDropped, importPickedDirectory,
-  savePreview, boot, updateEdits, snapshotOf,
+  savePreview, boot, updateEdits, snapshotOf, reloadLibrary,
 } = useCatalog<Snapshot, typeof viewSettings>({
   api: API,
   errorMessage, cropMode,
@@ -3672,6 +3673,156 @@ const {
     } else baselines.delete(scope);
   },
 });
+// ── MCP: the editor's tools, for an MCP client (useMcpBridge) ──
+//
+// The assistant's tools, as they are, plus what an outside caller needs that
+// the chat does not: opening a photo, undo/redo, the saved recipes, and the
+// export render the server writes to disk. A tool about one photo takes
+// `photo`, which it opens in the editor first, so what the caller changes is
+// on screen, in history and saved exactly as a hand edit would be.
+const MCP_SCOPED = new Set(["view_image", "compare", "view_mask", "measure", "sample", "get_edit", "set_edit", "apply_recipe"]);
+const MCP_PHOTO_ARG = { type: "string", description: "Photo id (from list_photos); it is opened in the editor first. Default: the photo open now." };
+// How long a photo may take to open (a large RAW's first decode) before a call gives up.
+const MCP_OPEN_TIMEOUT_MS = 3 * 60 * 1000;
+
+function mcpWhenReady(id: string): Promise<void> {
+  const settled = () => activeId.value !== id || photoReady(id);
+  const check = () => {
+    if (activeId.value !== id) throw new Error("Another photo was opened in the editor meanwhile");
+    if (decode.value.phase === "failed") throw new Error("The photo failed to decode");
+  };
+  if (settled()) { check(); return Promise.resolve(); }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { stop(); reject(new Error("The photo took too long to open")); }, MCP_OPEN_TIMEOUT_MS);
+    const stop = watch(settled, v => {
+      if (!v) return;
+      stop();
+      clearTimeout(timer);
+      try { check(); resolve(); } catch (err) { reject(err); }
+    });
+  });
+}
+
+// The photo a call is about, open and decoded.
+async function mcpScope(photo: unknown): Promise<string> {
+  if (photo === undefined || photo === null || photo === "") {
+    if (!activeId.value) throw new Error("No photo is open in the editor: pass `photo` (an id from list_photos)");
+    await mcpWhenReady(activeId.value);
+    return activeId.value;
+  }
+  if (typeof photo !== "string") throw new Error("`photo` is a photo id");
+  if (photo !== activeId.value) {
+    await openPhoto(photo);
+    if (activeId.value !== photo) throw new Error(`Could not open photo ${photo}: is it in the library? (list_photos)`);
+    await mcpWhenReady(photo);
+    // compare's default before: the edit as the photo was opened for this caller.
+    const now = captureSnapshot();
+    baselines.set(photo, { turn: now, edit: now });
+    return photo;
+  }
+  await mcpWhenReady(photo);
+  return photo;
+}
+
+function mcpStep(direction: "undo" | "redo"): McpBrowserTool {
+  return {
+    description: direction === "undo"
+      ? "Undo the last `steps` changes (default 1) to the photo's edit, by hand, by the assistant or over MCP alike. Returns what changed."
+      : "Redo `steps` changes (default 1) that undo took back. Returns what changed.",
+    inputSchema: { type: "object", properties: { photo: MCP_PHOTO_ARG, steps: { type: "integer", minimum: 1, maximum: 100 } } },
+    run: async args => {
+      await mcpScope(args.photo);
+      const before = captureSnapshot();
+      const steps = Math.trunc(numOr(args.steps, 1, 1, 100));
+      let done = 0;
+      for (; done < steps && (direction === "undo" ? canUndo.value : canRedo.value); done += 1) {
+        if (direction === "undo") undo(); else redo();
+        await nextTick();
+      }
+      const changed = diffEdit(before, captureSnapshot());
+      return textContent({ steps: done, changed, ...(done < steps ? { note: `nothing further to ${direction}` } : {}) });
+    },
+  };
+}
+
+const mcpTools = (): Record<string, McpBrowserTool> => {
+  const out: Record<string, McpBrowserTool> = {};
+  for (const [name, tool] of Object.entries(assistantTools)) {
+    // The server's list_photos lists any folder; the recipes are list_recipes here.
+    if (name === "list_photos") continue;
+    const scoped = MCP_SCOPED.has(name);
+    const params = tool.parameters as { properties?: Record<string, unknown> };
+    out[name] = {
+      description: name === "compare"
+        ? tool.description.replace("the edit when this turn started (default)", "the edit when the photo was opened for you, or when you first touched it (default)")
+        : tool.description,
+      inputSchema: scoped ? { ...params, properties: { photo: MCP_PHOTO_ARG, ...params.properties } } : tool.parameters,
+      readOnly: tool.role !== "mutate",
+      run: async args => {
+        const { photo, ...rest } = args;
+        const scope = scoped ? await mcpScope(photo) : activeId.value;
+        return tool.run(rest, scope);
+      },
+    };
+  }
+  out.open_photo = {
+    description: "Open a photo in the editor (the develop view) and wait until it has decoded. The editing tools open the photo they are given themselves; this is for showing the user one.",
+    inputSchema: { type: "object", properties: { id: { type: "string", description: "Photo id (from list_photos)" } }, required: ["id"] },
+    run: async args => {
+      const id = await mcpScope(args.id);
+      setView("develop");
+      return textContent({ open: id, name: activeSource.value?.name ?? null });
+    },
+  };
+  out.get_editor_state = {
+    description: "What the editor shows now: the open photo (id, name), the view (library grid or develop), the folder open in the tree, and whether the photo is still decoding.",
+    inputSchema: { type: "object", properties: {} },
+    readOnly: true,
+    run: async () => textContent({
+      openPhoto: activeSource.value ? { id: activeSource.value.id, name: activeSource.value.name } : null,
+      view: libraryView.value, folderId: selectedFolderId.value, decode: decode.value.phase,
+      canUndo: canUndo.value, canRedo: canRedo.value,
+    }),
+  };
+  out.list_recipes = {
+    description: "The user's saved recipes (presets): each name and the sections it carries. get_recipe reads one, apply_recipe lays it over a photo.",
+    inputSchema: { type: "object", properties: {} },
+    readOnly: true,
+    run: async () => textContent({ recipes: savedRecipes.value.map(r => ({ name: r.name, sections: r.data.sections })) }),
+  };
+  out.undo = mcpStep("undo");
+  out.redo = mcpStep("redo");
+  // Wrapped by the server's export_photo, which writes the file; not listed to clients itself.
+  out.export_render = {
+    description: "Render a photo for export and hand the JPEG to the server (export_photo's browser half).",
+    inputSchema: { type: "object", properties: { photo: { type: "string" }, longEdge: { type: "integer" }, quality: { type: "integer" }, wideGamut: { type: "boolean" }, stripPrivate: { type: "boolean" } } },
+    run: async args => {
+      const id = typeof args.photo === "string" && args.photo ? args.photo : activeId.value;
+      if (!id) throw new Error("No photo is open in the editor: pass `photo`");
+      let plan: ExportPlan | null;
+      if (id === currentSourceId && activeSource.value) {
+        await mcpWhenReady(id);
+        plan = buildExportPlan();
+      } else {
+        const p = photoById(id) ?? null;
+        plan = await offscreenPlan(id, (await snapshotFor(id)) ?? defaultSnapshot(p?.name));
+      }
+      if (!plan) throw new Error("Nothing to export");
+      const defaults = exportFile();
+      const file: ExportFile = {
+        longEdge: Number.isFinite(args.longEdge) ? Math.max(0, Math.trunc(args.longEdge as number)) : defaults.longEdge,
+        quality: Number.isFinite(args.quality) ? clamp(args.quality as number, 1, 100) / 100 : defaults.quality,
+        wideGamut: typeof args.wideGamut === "boolean" ? args.wideGamut : defaults.wideGamut,
+        stripPrivate: typeof args.stripPrivate === "boolean" ? args.stripPrivate : defaults.stripPrivate,
+      };
+      const blob = await finishedJpeg(plan, file);
+      return { content: textContent({ filename: plan.filename }), blob };
+    },
+  };
+  return out;
+};
+useMcpBridge({ tools: mcpTools, onCatalogChanged: removed => reloadLibrary(removed) });
+
 // The provider of the selected model, when the server has no key for it: the
 // request would come back as a provider's error, with nothing to say where a
 // key goes. Null while the registry is still unknown — nothing to claim yet.

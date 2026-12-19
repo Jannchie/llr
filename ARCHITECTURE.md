@@ -215,6 +215,21 @@ model with each prompt. The key is one saved from the model settings
 and never read back out — the browser is told only a saved key's last four
 characters), else the provider's usual env var.
 
+## MCP
+
+`POST /mcp` serves the same editor to outside agents (`mcp.ts`: JSON-RPC in
+the stateless form of Streamable HTTP; `mcp-stdio.ts` relays stdio clients to
+it). The library tools run in the API against the catalog (`mcp-tools.ts`).
+The editing tools cannot: the pixels, the live edit and its history are the
+browser's. So they take the assistant's route the other way round
+(`mcp-bridge.ts`, `useMcpBridge`): every open tab holds an SSE stream on
+`/mcp/bridge`, says which tools it offers (the assistant's, plus open, undo,
+redo and the export render), and runs a call it is sent against the live
+state, opening the photo the call names first. The tab used last gets the
+calls. An export's JPEG comes back up as a separate PUT, and the API writes
+it where the caller asked. A library change made over MCP is broadcast down
+the same streams, so the open tabs re-read the tree and drop deleted photos.
+
 ## Testing
 
 Pure logic is tested where it lives: vitest for the web rendering maths,

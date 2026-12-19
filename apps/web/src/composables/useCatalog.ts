@@ -776,8 +776,25 @@ export function useCatalog<S, V>(opts: {
   // Another tab may have imported or reorganised meanwhile; the catalog is
   // the truth, so coming back to this tab re-reads what it shows.
   function onVisible(): void {
-    if (document.visibilityState !== "visible" || importProgress.value) return;
+    if (document.visibilityState === "visible") reloadLibrary();
+  }
+  /**
+   * Re-read the tree, the open folder and the open photo's record from the
+   * catalog, which changed elsewhere. `removed`: photos known to be gone
+   * (deleted over MCP), forgotten here so no save for them is retried; the
+   * open photo among them closes.
+   */
+  function reloadLibrary(removed: readonly string[] = []): void {
+    if (removed.length) {
+      forgetPhotos([...removed]);
+      if (activeId.value && removed.includes(activeId.value)) clearActive();
+    }
+    if (importProgress.value) return;
     void refreshTree().then(() => selectFolder(selectedFolderId.value, { keepSelection: true })).catch(() => {});
+    const id = activeId.value;
+    if (id && !pendingActivation) {
+      void api.getPhoto(id).then(p => { if (p && activeId.value === id) apply(p); }).catch(() => {});
+    }
   }
   onMounted(() => document.addEventListener("visibilitychange", onVisible));
   onBeforeUnmount(() => document.removeEventListener("visibilitychange", onVisible));
@@ -791,6 +808,6 @@ export function useCatalog<S, V>(opts: {
     activateSource, selectSource, openPhoto, setView,
     selectFolder, toggleExpanded, createFolder, renameFolder, moveFolder, deleteFolder,
     removePhotos, pendingRemoval, undoRemoval, renamePhoto, movePhotos, importFiles, importDropped, importPickedDirectory,
-    savePreview, boot, updateEdits, snapshotOf,
+    savePreview, boot, updateEdits, snapshotOf, reloadLibrary,
   };
 }

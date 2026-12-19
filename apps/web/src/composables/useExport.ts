@@ -236,7 +236,7 @@ export function useExport(opts: {
 }
 
 /** Render `plan` at full resolution as `file`, and have the server embed its edit (llr:* XMP + lossless LLR JSON) and the RAW's EXIF. */
-async function finishedJpeg(plan: ExportPlan, file: ExportFile): Promise<Blob> {
+export async function finishedJpeg(plan: ExportPlan, file: ExportFile): Promise<Blob> {
   const { blob, wideGamut } = await renderPlan(plan, { quality: file.quality, longEdge: file.longEdge, wideGamut: file.wideGamut });
   const fd = new FormData();
   fd.append("file", blob, "export.jpg");

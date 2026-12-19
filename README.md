@@ -60,6 +60,10 @@ and iterates until the intent reads without over-correction. Every change is a
 history step: undo it, or take over by hand mid-way. The prompt above cost
 $0.40 on `gpt-5.6-sol`. Bring your own key; any provider `pi-ai` knows works.
 
+The same tools, and the library besides, are an MCP server for any outside
+agent (Claude Code, Claude Desktop, an IDE): see [Use it from an MCP
+client](#use-it-from-an-mcp-client).
+
 ## Run it
 
 Node 22+, pnpm 10, [uv](https://docs.astral.sh/uv/) for the Python worker,
@@ -102,6 +106,35 @@ Drop a RAW on the page. Then, optionally:
   arrow keys, `F2` to rename in place, `Delete` to remove, and a right-click
   menu on a photo (or on the empty space) to open, rename, move to a folder,
   select, or import into the folder you are in.
+
+## Use it from an MCP client
+
+The API serves MCP at `http://127.0.0.1:41190/mcp` (Streamable HTTP, stateless)
+while `pnpm dev` runs. For Claude Code:
+
+```bash
+claude mcp add --transport http llr http://127.0.0.1:41190/mcp
+```
+
+A client that only starts a local process gets the same server over stdio
+from `apps/api/src/mcp-stdio.ts`, which relays to the running API — in Claude
+Desktop's `claude_desktop_config.json`:
+
+```json
+{ "mcpServers": { "llr": { "command": "npx", "args": ["tsx", "/path/to/llr/apps/api/src/mcp-stdio.ts"] } } }
+```
+
+The library tools — folders, photos, `import_photos` from paths on this
+machine, stored previews, rename, move, delete — work on their own. Everything
+that renders or edits — `view_image`, `compare`, `measure`, `sample`,
+`get_edit`, `set_edit`, `apply_recipe`, `undo` / `redo`, and `export_photo`,
+which writes the JPEG to a path you give — runs in the open LLR tab, so keep
+one open: the photo a call names is opened there, and every change shows up
+live, enters the undo history and is saved like a hand edit. With several tabs
+open, the one used last runs them.
+
+There is no authentication, as for the rest of the API: anything on this
+machine that can reach the port can edit, export and delete in the library.
 
 ## More
 
