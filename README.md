@@ -54,7 +54,7 @@ engine is a per-image switch.
 ![The Assistant tab: a prompt, the tool calls it made, and the result](docs/readme/assistant.jpg)
 
 The Assistant is an agent with tools over the same state the sliders drive. It
-looks at the render, edits (Basic sliders, HSL, colour grading, curves, crop,
+looks at the render, edits (Basic sliders, the colour mixer, colour grading, curves, crop,
 masks, Creative Look, DRO, denoise), compares before/after, measures clipping,
 and iterates until the intent reads without over-correction. Every change is a
 history step: undo it, or take over by hand mid-way. The prompt above cost

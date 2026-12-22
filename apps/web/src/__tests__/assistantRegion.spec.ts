@@ -46,8 +46,8 @@ describe("samplePoints", () => {
 
   it("reads the pixel under a point when the radius is smaller than one", () => {
     const [top, bottom, corner] = samplePoints(frame, 4, 2, [{ x: 0, y: 0 }, { x: 0, y: 1 }, { x: 1, y: 1 }], 0);
-    expect(top).toEqual({ x: 0, y: 0, rgb: [255, 0, 0], luminance: 54, chroma: 1 });
-    expect(bottom).toEqual({ x: 0, y: 1, rgb: [128, 128, 128], luminance: 128, chroma: 0 });
+    expect(top).toEqual({ x: 0, y: 0, rgb: [255, 0, 0], luminance: 54, chroma: 1, hue: 29 });
+    expect(bottom).toEqual({ x: 0, y: 1, rgb: [128, 128, 128], luminance: 128, chroma: 0, hue: null });
     expect(corner.rgb).toEqual([255, 255, 255]);
   });
 

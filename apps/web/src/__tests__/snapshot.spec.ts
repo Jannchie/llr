@@ -21,6 +21,8 @@ function earliest(): Snapshot {
   };
 }
 
+const point = (id: string, hue: number, dH = 0) => ({ id, hue, dH, dS: 0, dL: 0, width: 40, tension: 0 });
+
 describe("normalizeSnapshot", () => {
   it("leaves a current snapshot as it is", () => {
     const now = defaultSnapshot("DSC0001.ARW");
@@ -84,23 +86,25 @@ describe("normalizeSnapshot", () => {
   });
 
   it("returns nothing that aliases the stored snapshot", () => {
-    const stored = { ...defaultSnapshot(), erase: [{ id: "e1", points: [[0.1, 0.2]] as [number, number][], radius: 0.02 }] };
+    const stored = { ...defaultSnapshot(), colorPoints: [point("a", 100, 5)], erase: [{ id: "e1", points: [[0.1, 0.2]] as [number, number][], radius: 0.02 }] };
     const s = normalizeSnapshot(stored);
     s.recipe.exposure = 3;
-    s.hslHue[0] = 9;
+    s.colorPoints[0]!.dH = 9;
     s.crop.w = 0.5;
     s.erase[0].points.push([0.3, 0.4]);
     s.bypass.push("curve");
     expect(stored.recipe.exposure).toBe(0);
-    expect(stored.hslHue[0]).toBe(0);
+    expect(stored.colorPoints[0]!.dH).toBe(5);
     expect(stored.crop.w).toBe(1);
     expect(stored.erase[0].points).toHaveLength(1);
     expect(stored.bypass).toEqual([]);
   });
 
-  it("pads HSL bands a corrupt record lost", () => {
-    const s = normalizeSnapshot({ ...earliest(), hslHue: [5, 6] });
-    expect(s.hslHue).toEqual([5, 6, 0, 0, 0, 0, 0, 0]);
+  it("reads the eight bands of an older record as points, and points over bands", () => {
+    const s = normalizeSnapshot({ ...earliest(), hslSat: [0, 0, 0, 40] });
+    expect(s.colorPoints.map(p => [p.id, p.dS])).toEqual([["band2", 0], ["band3", 0.4], ["band4", 0]]);
+    expect(s).not.toHaveProperty("hslSat");
+    expect(normalizeSnapshot({ ...earliest(), hslSat: [50], colorPoints: [] }).colorPoints).toEqual([]);
   });
 });
 
@@ -131,24 +135,24 @@ describe("revertStep", () => {
     const h = historyOf(
       s => { s.recipe.exposure = 1; },
       s => { s.recipe.contrast = 20; },
-      s => { s.hslSat[2] = 30; },
+      s => { s.colorPoints.push(point("a", 100, 30)); },
     );
     const out = without(h, 2)!;
     expect(out.recipe.contrast).toBe(0);
     expect(out.recipe.exposure).toBe(1);
-    expect(out.hslSat[2]).toBe(30);
+    expect(out.colorPoints).toEqual([point("a", 100, 30)]);
   });
 
   it("puts back only the keys the step changed", () => {
     const h = historyOf(
       s => { s.recipe.exposure = 1; s.grading.shS = 10; },
-      s => { s.recipe.shadows = 40; s.grading.hlS = 25; s.hslHue[1] = 5; },
-      s => { s.recipe.exposure = 2; s.hslHue[4] = -8; },
+      s => { s.recipe.shadows = 40; s.grading.hlS = 25; s.colorPoints.push(point("a", 50, 5)); },
+      s => { s.recipe.exposure = 2; s.colorPoints.push(point("b", 200, -8)); },
     );
     const out = without(h, 2)!;
     expect(out.recipe).toEqual({ ...defaultRecipe(), exposure: 2 });
     expect(out.grading).toEqual({ ...defaultGrading(), shS: 10 });
-    expect(out.hslHue).toEqual([0, 0, 0, 0, -8, 0, 0, 0]);
+    expect(out.colorPoints).toEqual([point("b", 200, -8)]);
   });
 
   it("leaves alone what a later step changed again", () => {

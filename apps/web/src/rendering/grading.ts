@@ -23,10 +23,6 @@ export function gradingHueToTurns(deg: number): number {
   return deg / 360;
 }
 
-export function gradingHueDeg(deg: number): number {
-  return ((deg % 360) + 360) % 360;
-}
-
 /** HSV → sRGB at V=1: hue in turns, `s` in [0,1]. Identity (white) at s=0. */
 export function gradingHsv(h: number, s: number): [number, number, number] {
   h = (h - Math.floor(h)) * 6;

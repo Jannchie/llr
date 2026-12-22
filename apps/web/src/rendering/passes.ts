@@ -29,6 +29,7 @@ import {
   LAB_WHITE, SRGB_TO_XYZ, XYZ_TO_SRGB,
 } from "./camera-match";
 import { LUT_GLSL } from "./curve";
+import { COLOR_POINTS_GLSL, COLOR_POINTS_MAX } from "./color-points";
 import { HSL_GLSL } from "./hsl-bands";
 import { TONAL_GLSL } from "./tonal-model";
 import { MASK_GLSL } from "./masks";
@@ -319,11 +320,12 @@ uniform int u_tonalActive;      // 1 if highlights or shadows is non-zero
 uniform sampler2D u_mask_lum;
 uniform float u_maskShift;      // log2(luma(wbGain)) + exposure - log2(0.18)
 uniform int u_hasMask;          // 0 -> fall back to per-pixel weights
-uniform int u_hslActive;        // 1 if any HSL band adjustment is non-zero
-// HSL Color Mixer (8 ranges × 3 adjustments)
-uniform float u_hsl_h[8];
-uniform float u_hsl_s[8];
-uniform float u_hsl_l[8];
+// Colour mixer: the control points in use (0 = the mixer is off), packed by
+// packColorPoints, and the one whose reach is shown (-1 = none, always on export).
+uniform int u_cpCount;
+uniform int u_cpReach;
+uniform vec4 u_cpA[${COLOR_POINTS_MAX}];
+uniform vec4 u_cpB[${COLOR_POINTS_MAX}];
 // Color Grading. Wheel tints arrive as linear-ProPhoto multipliers, built on
 // the CPU in grading.ts from the display-referred wheel colour (identity =
 // vec3(1) at S=0). Routing them through sRGB there is what keeps the luminance
@@ -480,6 +482,7 @@ uniform float u_imgAspect;
 ${COLOR_GLSL}
 ${TONAL_GLSL}
 ${HSL_GLSL}
+${COLOR_POINTS_GLSL}
 ${LUT_GLSL}
 ${RELIGHT_GLSL}
 ${MASK_GLSL}
@@ -816,12 +819,12 @@ float droLocalMean(vec2 uv, float ylog) {
   return acc.y <= 0.0 ? u_droScale.x : acc.x / acc.y;
 }
 
-// The selection colour for the HSL mixer and the masks: a 5x5 binomial of the
+// The selection colour for the colour mixer and the masks: a 5x5 binomial of the
 // source around the pixel, then the same gain -> WB chain as the main sample.
-// Which band a pixel belongs to is a property of its *neighbourhood*, not of
-// the pixel: chroma noise swings a single pixel's hue by more than the
-// Red-Orange centres are apart (0.41 rad, the tightest pair), so per-pixel
-// weights speckle — adjacent pixels land in different bands and only some of
+// Which hue a pixel belongs to is a property of its *neighbourhood*, not of
+// the pixel: chroma noise swings a single pixel's hue by more than
+// two control points may be apart, so per-pixel
+// weights speckle — adjacent pixels land on different points and only some of
 // them take the move. The adjustment still applies to this pixel's own colour,
 // so detail and edges survive.
 //
@@ -955,17 +958,17 @@ void main() {
   // weights blend the *parameters* — p + Σ w·Δp — and each block runs once,
   // rather than mixing f(p) with f(p+Δp) per group. White balance is the
   // exception in form only: it is linear, so blending its matrix is blending
-  // its result. Selection reads the WB'd neighbourhood (same as HSL) on the
+  // its result. Selection reads the WB'd neighbourhood (same as the colour mixer) on the
   // perceptual axis toneRegions uses, so a noisy shadow does not speckle the
   // range. u_maskGroups is a uniform: the branch is coherent, and at 0 the
   // default path below is untouched — bit for bit.
-  // The masks and the HSL mixer read the same neighbourhood, at the same
+  // The masks and the colour mixer read the same neighbourhood, at the same
   // position, through the same WB — 9 taps and an Oklab round-trip that both
   // would otherwise fetch for themselves on any frame where both are on.
   // Still behind a uniform branch, so a frame with neither pays nothing.
   vec3 labSel = vec3(0.0);
   float pLum = 0.0;
-  if (u_maskGroups > 0 || u_hslActive == 1) {
+  if (u_maskGroups > 0 || u_cpCount > 0) {
     vec3 cSel = wbNeighbourhood(lensUV, lensGain);
     pLum = srgbEncode(clamp(ppLuma(cSel) * exp2(u_exposure), 0.0, 1.0));
     labSel = proPhotoToOklab(cSel);
@@ -1109,7 +1112,7 @@ void main() {
       : 0.0;
     float scale = sat * (1.0 + (vib - 1.0) * w * (1.0 - SKIN_DAMP * skinW));
     lab.yz *= scale;
-    // The local Hue slider (no global counterpart): turn (a, b) as the HSL
+    // The local Hue slider (no global counterpart): turn (a, b) as the colour
     // mixer does, on the same ±0.5 rad scale.
     if (dHue != 0.0) {
       float ch = cos(dHue), sh = sin(dHue);
@@ -1118,12 +1121,12 @@ void main() {
     c = max(oklabToProPhoto(lab), 0.0);
   }
 
-  // --- HSL Color Mixer (OkLCh per-band, hue-stable) ---
-  // Skip the Oklab round-trip + 8-band hue loop entirely when no band is touched
+  // --- Colour mixer (OkLCh per hue, hue-stable) ---
+  // Skip the Oklab round-trip + control-point loop entirely when no point does anything
   // (the default). This is the shader's most expensive block, and like the
   // vibrance/saturation guard above it must not run an identity round-trip per
   // pixel every frame. Branch is on a uniform, so it is coherent across the draw.
-  if (u_hslActive == 1) {
+  if (u_cpCount > 0) {
     vec3 lab = proPhotoToOklab(c);
     // The selection colour (labSel, computed once above) is the
     // neighbourhood's, not the pixel's (wbNeighbourhood says why). Sampling
@@ -1132,35 +1135,41 @@ void main() {
     // rotating hue, and the gate reads the ratio C/L, which those scalings
     // leave near enough alone.
     // Chroma gate: hue is meaningless where chroma is, so near-neutral pixels
-    // must fall out of every band rather than land in a random one
+    // must fall out of every point's reach rather than land in a random one
     // (hsl-bands.ts). Hue/Saturation and Luminance smoothstep the same ratio
     // over different windows; Luminance is gated harder because it is the axis
     // that shows the noise.
     float rel = hslChromaRatio(length(labSel.yz), labSel.x);
     float sel = smoothstep(HSL_SEL_S0, HSL_SEL_S1, rel);
+    float shown = 0.0;
     if (sel > 1e-3) {
       float hSel = atan(labSel.z, labSel.y);           // Oklab hue, radians
-      // Triangular partition-of-unity band weights (HSL_GLSL, hsl-bands.ts):
-      // adjacent band values interpolate exactly, with no dead zones between
-      // widely spaced centres and no overshoot where bands used to overlap.
-      float hAdj = 0.0, sAdj = 0.0, lAdj = 0.0;
-      for (int k = 0; k < 8; k++) {
-        float m = hslBandWeight(k, hSel);
-        hAdj += m * u_hsl_h[k];
-        sAdj += m * u_hsl_s[k];
-        lAdj += m * u_hsl_l[k];
+      // Every point's reach stops at its neighbours, so values are exact at the
+      // points and never overshoot between them (color-points.ts).
+      vec3 adj = vec3(0.0); float sum = 0.0;
+      for (int k = 0; k < u_cpCount; k++) {
+        float m = colorPointWeight(u_cpB[k], wrapAngle(hSel - u_cpA[k].x));
+        adj += m * u_cpA[k].yzw; sum += m;
+        if (k == u_cpReach) shown = m;
       }
+      if (sum > 1.0) { adj /= sum; shown /= sum; }
+      shown *= sel;
       // Hue and saturation move this pixel's own (a,b) — the neighbourhood only
-      // chose the band. Rotating the vector directly is exact and avoids a
+      // chose the hue. Rotating the vector directly is exact and avoids a
       // second atan2 just to re-encode an angle nothing else reads.
-      float dH = hAdj * sel * 0.5;
+      float dH = adj.x * sel;
       float cd = cos(dH), sd = sin(dH);
-      lab.yz = (1.0 + sAdj * sel) * vec2(lab.y * cd - lab.z * sd, lab.y * sd + lab.z * cd);
+      lab.yz = (1.0 + adj.y * sel) * vec2(lab.y * cd - lab.z * sd, lab.y * sd + lab.z * cd);
       // Luminance also fades into the deepest stop: its Oklab-L offset is
       // additive, so a fixed step is a far larger relative move down in the
       // shadows — re-amplifying exactly what the gate just damped.
-      lAdj *= smoothstep(HSL_SEL_L_S0, HSL_SEL_L_S1, rel) * hslLumFade(lab.x);
-      lab.x = max(lab.x + lAdj * 0.15, 0.0);           // per-band luminance
+      float lAdj = adj.z * smoothstep(HSL_SEL_L_S0, HSL_SEL_L_S1, rel) * hslLumFade(lab.x);
+      lab.x = max(lab.x + lAdj * COLOR_LUM_STEP, 0.0);
+      c = max(oklabToProPhoto(lab), 0.0);
+    }
+    // Showing a point's reach: everything it does not touch goes grey and dim.
+    if (u_cpReach >= 0) {
+      lab.yz *= shown; lab.x *= mix(0.6, 1.0, shown);
       c = max(oklabToProPhoto(lab), 0.0);
     }
   }
@@ -2524,15 +2533,14 @@ export const PASSES: PassDef[] = [
     "u_wbMatrix", "u_exposure", "u_sonyLinearExposure", "u_displayGamut",
     "u_highlights", "u_shadows",
     "u_vibrance", "u_saturation", "u_clarity", "u_dehaze",
-    "u_tonalActive", "u_hslActive", "u_maskShift", "u_hasMask",
+    "u_tonalActive", "u_cpCount", "u_cpReach", "u_maskShift", "u_hasMask",
     "u_maskGroups", "u_maskUse", "u_maskPreview", "u_imgFromTex", "u_imgAspect",
     "u_rlActive", "u_rlCount", "u_rlView", "u_rlDepthRef", "u_aux",
     "u_rlHasGeo", "u_rlDepthLog", "u_fog", "u_lbActive", "u_srcTexel", "u_defringe", "u_rlK", "u_rlAmbient", "u_rlWrap", "u_rlFalloff", "u_rlShadows", "u_rlGeo",
     ...Array.from({ length: RELIGHT_MAX_LIGHTS }, (_, k) => `u_rlPos[${k}]`),
     ...Array.from({ length: RELIGHT_MAX_LIGHTS }, (_, k) => `u_rlCol[${k}]`),
-    "u_hsl_h[0]","u_hsl_h[1]","u_hsl_h[2]","u_hsl_h[3]","u_hsl_h[4]","u_hsl_h[5]","u_hsl_h[6]","u_hsl_h[7]",
-    "u_hsl_s[0]","u_hsl_s[1]","u_hsl_s[2]","u_hsl_s[3]","u_hsl_s[4]","u_hsl_s[5]","u_hsl_s[6]","u_hsl_s[7]",
-    "u_hsl_l[0]","u_hsl_l[1]","u_hsl_l[2]","u_hsl_l[3]","u_hsl_l[4]","u_hsl_l[5]","u_hsl_l[6]","u_hsl_l[7]",
+    ...Array.from({ length: COLOR_POINTS_MAX }, (_, k) => `u_cpA[${k}]`),
+    ...Array.from({ length: COLOR_POINTS_MAX }, (_, k) => `u_cpB[${k}]`),
     "u_grad_sh_tint","u_grad_md_tint","u_grad_hl_tint",
     "u_grad_blend","u_grad_balance",
     "u_curve_lut", "u_curveActive", "u_hasProfileCurve", "u_profileCurveSrgb",

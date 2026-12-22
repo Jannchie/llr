@@ -1413,7 +1413,18 @@ def build_llr_attrs(settings: dict[str, Any]) -> OrderedDict[str, str]:
     attrs["llr:ParametricMidtoneSplit"] = f"{round(_num(parametric, 'midtoneSplit', 50))}"
     attrs["llr:ParametricHighlightSplit"] = f"{round(_num(parametric, 'highlightSplit', 75))}"
 
-    # HSL: 8 channels (red→magenta), comma-joined in channel order.
+    # Colour mixer: one "hue,shift,sat,lum,width,tension" per point, degrees and percent.
+    points = settings.get("colorPoints") or []
+    if points:
+        attrs["llr:ColorPoints"] = ";".join(
+            ",".join(
+                f"{round(_num(p, key) * scale, 1):g}"
+                for key, scale in (("hue", 1), ("dH", 1), ("dS", 100), ("dL", 100), ("width", 1), ("tension", 100))
+            )
+            for p in points
+        )
+
+    # What the mixer was before its points: 8 channels (red→magenta), comma-joined.
     def joined(values: Any) -> str:
         return ",".join(f"{round(float(v))}" for v in (values or []))
 

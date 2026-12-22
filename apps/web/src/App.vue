@@ -18,7 +18,10 @@ import {
 } from "./rendering/crop";
 import { API, fetchAiMasks, fetchLinear, fetchRelightGeometry, fetchLookProfile, type ColorProfileMeta, type DenoisePayload, type LinearMeta, type LinearRequest, type LookTweaks, type LookTweakKey } from "./api";
 import { type PersistedEdit } from "./edits";
-import { gradingTint, gradingHueDeg } from "./rendering/grading";
+import type { ColorPoint } from "./rendering/color-points";
+import { colorSamples, colorSource, type ColorSource } from "./rendering/color-samples";
+import { mod360 } from "./rendering/color-spaces";
+import { gradingTint } from "./rendering/grading";
 import { parseLensCorr, mixLensTable, LENS_IDENTITY, type LensCorr } from "./rendering/lens";
 import { cloneErase, eraseWire, lensWarp, ERASE_MAX_LINES, ERASE_MAX_POINTS, ERASE_MAX_STROKES, type EraseStroke } from "./rendering/erase";
 import { rasterBrushes, sameBrushes, type BrushStroke } from "./rendering/brush";
@@ -28,10 +31,11 @@ import {
   packMasks, presetGroup, defaultComponent, defaultAdjust, cloneMasks, MASK_PRESETS, MASK_GROUPS, MASK_COMPS, AI_KINDS,
   type MaskGroup, type MaskType, type MaskAdjust, type MaskPresetName,
 } from "./rendering/masks";
-import { exposureSummary, formatBytes, clamp, IMPORT_ACCEPT, IMPORT_FORMAT_HINT, type Photo } from "./ui";
+import { exposureSummary, formatBytes, clamp, newId, wheelOwner, IMPORT_ACCEPT, IMPORT_FORMAT_HINT, type Photo } from "./ui";
 import { buildSections, GROUP_KEYS, SORT_KEYS, type GroupKey, type SortKey } from "./librarySort";
 import { pathOf, type FolderNode } from "./catalogTree";
 import { t, locale, setLocale, LOCALES, type MessageKey } from "./i18n";
+import ColorRing from "./components/ColorRing.vue";
 import SliderRow from "./components/SliderRow.vue";
 import SelectMenu from "./components/SelectMenu.vue";
 import Filmstrip from "./components/Filmstrip.vue";
@@ -52,7 +56,8 @@ import { useEraseEditor } from "./composables/useEraseEditor";
 import { useLiquifyEditor } from "./composables/useLiquifyEditor";
 import { useBrushSize, type BrushSize } from "./composables/useBrushSize";
 import { LIQUIFY_MAX_STROKES, LIQUIFY_MODES, makeLiquifyStroke, type LiquifyMode, type LiquifyStroke } from "./rendering/liquify";
-import { useRelightEditor, useFocusPicker } from "./composables/useRelightEditor";
+import { useColorPicker, useColorPoints } from "./composables/useColorPoints";
+import { useRelightEditor, useFocusPicker, useImageOverlay } from "./composables/useRelightEditor";
 import { useWorkerAnalysis } from "./composables/useWorkerAnalysis";
 import { useModelStatus } from "./composables/useModelStatus";
 import { activityOf, decodingFor, IDLE, type DecodeCause, type DecodeState } from "./activity";
@@ -61,8 +66,8 @@ import { useHistogram } from "./composables/useHistogram";
 import { finishedJpeg, renderPlan, useExport, type ExportFile, type ExportPlan } from "./composables/useExport";
 import { useMcpBridge, type BridgeHandler } from "./composables/useMcpBridge";
 import {
-  DRO_MAX, HSL_RANGES, LOOK_TWEAK_ORDER, MASK_ADJUST_SLIDERS, MASK_OPS, MASK_TYPES, REGION_SCHEMA, SET_EDIT_SCHEMA,
-  SLIDER_DEFAULTS, ZERO_LOOK, assistantEditOf, deg, describeSnapshot, diffEdit, effectiveRecipeOf, groups, maskAt, newMaskId, num, numOr, rad,
+  DRO_MAX, LOOK_TWEAK_ORDER, MASK_ADJUST_SLIDERS, MASK_OPS, MASK_TYPES, REGION_SCHEMA, SET_EDIT_SCHEMA,
+  SLIDER_DEFAULTS, ZERO_LOOK, assistantEditOf, deg, describeSnapshot, diffEdit, effectiveRecipeOf, groups, maskAt, num, numOr, rad,
   type AssistantFrame, type EditTab, type MaskSliderKey, type SliderGroup,
 } from "./editCore";
 import { getRecipes, putRecipes } from "./catalog-api";
@@ -407,12 +412,12 @@ const srcFullW = ref(0);
 const srcFullH = ref(0);
 let resizeObs: ResizeObserver | null = null;
 
-// ── HSL & Color Grading state ──
+// ── Colour mixer & Color Grading state ──
 
-const hslHue = reactive([0, 0, 0, 0, 0, 0, 0, 0]);
-const hslSat = reactive([0, 0, 0, 0, 0, 0, 0, 0]);
-const hslLum = reactive([0, 0, 0, 0, 0, 0, 0, 0]);
-const hslTab = ref<"hue"|"sat"|"lum">("hue");
+const colorPoints = reactive<ColorPoint[]>([]);
+const mixer = useColorPoints(colorPoints);
+// View state: whether the photo shows only what the selected point reaches.
+const showColorReach = ref(false);
 
 const grading = reactive(defaultGrading());
 
@@ -454,7 +459,7 @@ const selectedGroup = computed(() => masks.find(g => g.id === selectedMask.value
 // colour it lands on.
 const HUE_TRACK = "linear-gradient(to right, #f0f, #00f, #0ff, #0f0, #ff0, #f00, #f0f)";
 // A saturation track: grey up to the full colour of the hue it saturates.
-const satTrack = (hue: number) => `linear-gradient(to right, #888, hsl(${gradingHueDeg(hue)}, 100%, 50%))`;
+const satTrack = (hue: number) => `linear-gradient(to right, #888, hsl(${mod360(hue)}, 100%, 50%))`;
 function maskTintTrack(key: MaskSliderKey, adjust: MaskAdjust): string | undefined {
   if (key === "tintHue") return HUE_TRACK;
   if (key === "tintSat") return satTrack(adjust.tintHue);
@@ -475,7 +480,7 @@ function maskLabel(g: MaskGroup): string {
 }
 function addMask(key: string): void {
   if (masks.length >= MASK_GROUPS) return;
-  const id = newMaskId();
+  const id = newId();
   masks.push(key in MASK_PRESETS
     ? presetGroup(key as MaskPresetName, id)
     : { id, enabled: true, invert: false, components: [defaultComponent(key as MaskType)], adjust: defaultAdjust() });
@@ -535,11 +540,11 @@ function addEraseStroke(points: [number, number][], radius: number): void {
   if (erase.length >= ERASE_MAX_STROKES || !points.length) return;
   const line = { points: points.slice(0, ERASE_MAX_POINTS), radius: Math.min(radius, 0.5) };
   if (eraseMode.value === "heal") {
-    erase.push({ id: newMaskId(), ...line, mode: "heal", ...eraseSoft() });
+    erase.push({ id: newId(), ...line, mode: "heal", ...eraseSoft() });
     return;
   }
   const d = eraseDraft.value;
-  if (!d) eraseDraft.value = { id: newMaskId(), ...line };
+  if (!d) eraseDraft.value = { id: newId(), ...line };
   else if (eraseDraftLines.value < ERASE_MAX_LINES) eraseDraft.value = { ...d, more: [...(d.more ?? []), line] };
 }
 function commitEraseDraft(): void {
@@ -636,7 +641,7 @@ watch(relightView, () => scheduleWebGLDraw());
 const LIGHT_COLORS = ["#ffd9a8", "#a8c8ff", "#ffffff", "#ff9a7a"];
 function addLight(u: number, v: number): void {
   if (relight.lights.length >= RELIGHT_MAX_LIGHTS) return;
-  const id = newMaskId();
+  const id = newId();
   relight.lights.push({ id, u, v, lift: 0.4, ev: 1, color: LIGHT_COLORS[relight.lights.length % LIGHT_COLORS.length]! });
   selectedLight.value = id;
 }
@@ -807,6 +812,16 @@ const {
   onDragEnd: () => flushPendingHistory(),
 });
 
+// ── Colour mixer: picking on the photo (useColorPicker) ──
+
+const colorSrc = shallowRef<ColorSource | null>(null);
+const mixerWb = computed((): [number, number] => { const r = effectiveRecipe(recipe, bypass); return [r.temperature, r.tint]; });
+const mixerSamples = computed(() => colorSrc.value && editTab.value === "color" ? colorSamples(colorSrc.value, ...mixerWb.value) : []);
+const { overlayRef: colorOverlayRef, viewBox: colorViewBox, sourcePoint: colorSourcePoint } = useImageOverlay({ crop, srcW, srcH, lens: viewLens });
+const {
+  picking: pickingColor, onHover: onColorHover, onLeave: onColorLeave, onPointerDown: onColorDown,
+} = useColorPicker({ mixer, source: colorSrc, wb: () => mixerWb.value, sourcePoint: colorSourcePoint, onDragEnd: () => flushPendingHistory() });
+
 // On-canvas readout in the crop editor: the angle while rotating, else the
 // armed line tool's hint.
 const cropReadout = computed(() => {
@@ -834,24 +849,14 @@ const XF_SLIDERS = [
 
 const WORKSPACE_BG: [number, number, number] = [0.07, 0.07, 0.08];
 
-function hslValue(i: number): number {
-  if (hslTab.value === "hue") return hslHue[i];
-  if (hslTab.value === "sat") return hslSat[i];
-  return hslLum[i];
-}
-function setHsl(i: number, v: number): void {
-  if (hslTab.value === "hue") hslHue[i] = v;
-  else if (hslTab.value === "sat") hslSat[i] = v;
-  else hslLum[i] = v;
-}
 function gradingColor(key: string): string {
   const g = grading as Record<string, number>;
   const h = g[key + "H"] ?? 0;
   const s = g[key + "S"] ?? 0;
-  return `hsl(${gradingHueDeg(h)}, ${s}%, 50%)`;
+  return `hsl(${mod360(h)}, ${s}%, 50%)`;
 }
 function resetHsl(): void {
-  for (let i = 0; i < 8; i++) { hslHue[i] = 0; hslSat[i] = 0; hslLum[i] = 0; }
+  mixer.replace([]);
 }
 function resetGrading(): void {
   grading.shH = 0; grading.shS = 0;
@@ -883,8 +888,7 @@ const groupEdited = (group: SliderGroup): boolean => group.items.some(s => isEdi
 function resetGroup(group: SliderGroup): void {
   for (const spec of group.items) recipe[spec.key] = SLIDER_DEFAULTS[spec.key];
 }
-const hslEdited = computed(() =>
-  hslHue.some(v => v !== 0) || hslSat.some(v => v !== 0) || hslLum.some(v => v !== 0));
+const hslEdited = computed(() => colorPoints.length > 0);
 const gradingEdited = computed(() => {
   const d = defaultGrading() as Record<string, number>;
   return Object.entries(grading).some(([k, v]) => v !== d[k]);
@@ -959,7 +963,7 @@ const {
 function captureSnapshot(): NormalizedSnapshot {
   return {
     recipe: { ...recipe },
-    hslHue: [...hslHue], hslSat: [...hslSat], hslLum: [...hslLum],
+    colorPoints: colorPoints.map(p => ({ ...p })),
     grading: { ...grading },
     curve: normalizeToneCurve(toneCurve.value),
     crop: cloneCrop(crop),
@@ -990,7 +994,7 @@ function setEditState(stored: Snapshot): void {
   // state is overwritten whole, so nothing of the previous photo survives.
   const s = normalizeSnapshot(stored);
   Object.assign(recipe, s.recipe);
-  for (let i = 0; i < 8; i++) { hslHue[i] = s.hslHue[i]; hslSat[i] = s.hslSat[i]; hslLum[i] = s.hslLum[i]; }
+  mixer.replace(s.colorPoints);
   Object.assign(grading, s.grading);
   toneCurve.value = s.curve;
   curveActive.value = -1;
@@ -1046,12 +1050,12 @@ initHistory();
 // with its predecessor: the sliders that moved (with their new value), or the
 // panel that changed. An author tag (the assistant) rides along when known.
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
-function describeStep(prev: Snapshot, next: Snapshot): string {
+function describeStep(prev: NormalizedSnapshot, next: NormalizedSnapshot): string {
   const parts: string[] = [];
   for (const key of Object.keys(next.recipe) as RecipeKey[]) {
     if (prev.recipe[key] !== next.recipe[key]) parts.push(`${t(`slider.${key}`)} ${formatSliderValue(key, next.recipe[key])}`);
   }
-  if (!same(prev.hslHue, next.hslHue) || !same(prev.hslSat, next.hslSat) || !same(prev.hslLum, next.hslLum)) parts.push(t("panel.hsl"));
+  if (!same(prev.colorPoints, next.colorPoints)) parts.push(t("panel.hsl"));
   if (!same(prev.grading, next.grading)) parts.push(t("panel.grading"));
   if (!same(prev.curve, next.curve)) parts.push(t("panel.curve"));
   if (!same(prev.crop, next.crop) || prev.aspect !== next.aspect) parts.push(t("panel.crop"));
@@ -1123,7 +1127,7 @@ async function revertHistoryStep(i: number): Promise<void> {
 // Newest first, the way a photographer reads it back.
 const historySteps = computed(() => history.value.map((snap, i) => ({
   index: i,
-  label: i === 0 ? t("history.start") : describeStep(history.value[i - 1], snap),
+  label: i === 0 ? t("history.start") : describeStep(normalizedStep(history.value[i - 1]), normalizedStep(snap)),
   author: historyLabelOf(i),
 })).reverse());
 // Which steps have something left to take back. Apart from the captions: this
@@ -1133,7 +1137,7 @@ const revertableSteps = computed(() => new Set(history.value.flatMap((_, i) => (
 // ── Per-image edits + persistence ──
 //
 // Each imported source owns an independent edit (snapshot + undo history). The
-// live reactive state (recipe/hsl/grading/curve/dcp + history) always mirrors
+// live reactive state (recipe/colour points/grading/curve/dcp + history) always mirrors
 // the active image; switching images saves the outgoing one here and loads the
 // incoming one back.
 
@@ -1615,6 +1619,7 @@ async function loadSource(id: string, opts: { resetView?: boolean; cause?: Decod
       }
     }
     webglRenderer.uploadImage(linearFloat, linMeta.width, linMeta.height);
+    colorSrc.value = colorSource(linearFloat, linMeta.width, linMeta.height);
     renderedId.value = id;
     // The geometry belongs to this decode's frame (erase fills included): keep
     // it only if it was made for the same one, and fetch it if it is wanted.
@@ -1743,8 +1748,10 @@ function buildPipelineParams(
   // switches, the live state its live ones.
   const b: ReadonlySet<BypassKey> = s ? new Set(s.bypass) : bypass;
   const r = effectiveRecipe(s?.recipe ?? recipe, b);
-  const zero = () => [0, 0, 0, 0, 0, 0, 0, 0];
-  const [hue, sat, lum] = b.has("hsl") ? [zero(), zero(), zero()] : s ? [s.hslHue, s.hslSat, s.hslLum] : [hslHue, hslSat, hslLum];
+  // Showing a point's reach is view-only like the live matte, so captures leave it out.
+  // It includes a point just placed, which is not in the edit yet.
+  const reach = !s && opts.matte === undefined && showColorReach.value && editTab.value === "color" && !b.has("hsl")
+    ? mixer.view.value.findIndex(p => p.id === mixer.selectedId.value) : -1;
   const g = b.has("grading") ? defaultGrading() : (s?.grading ?? grading);
   // Per-shot lens tables with the slider amounts mixed in. The renderer derives
   // the fill scale from these, so easing the slider eases the scale with it.
@@ -1767,9 +1774,8 @@ function buildPipelineParams(
     dehaze: r.dehaze,
     temperature: r.temperature,
     tint: r.tint,
-    hslH: hue.map(v => v / 100),
-    hslS: sat.map(v => v / 100),
-    hslL: lum.map(v => v / 100),
+    colorPoints: b.has("hsl") ? [] : s ? s.colorPoints : reach >= 0 ? mixer.view.value : colorPoints,
+    colorReach: reach,
     gradShTint: gradingTint(g.shH, g.shS / 100),
     gradMdTint: gradingTint(g.mdH, g.mdS / 100),
     gradHlTint: gradingTint(g.hlH, g.hlS / 100),
@@ -2294,6 +2300,8 @@ function onKeyDown(e: KeyboardEvent): void {
     if (b) { e.preventDefault(); b.step(e.key === "]" ? 1 : -1); return; }
   }
 
+  if (!inEditableText && pickingColor.value && e.key === "Escape") { e.preventDefault(); pickingColor.value = false; return; }
+
   // Erase: Enter fills what the draft has brushed, Esc drops it.
   if (!inEditableText && eraseDraft.value && editTab.value === "erase" && libraryView.value === "develop" && !cropMode.value) {
     if (e.key === "Enter") { e.preventDefault(); commitEraseDraft(); return; }
@@ -2365,7 +2373,7 @@ function onDrawnEdit(): void {
   schedulePersist();
   schedulePreview();
 }
-watch([recipe, hslHue, hslSat, hslLum, grading, masks, relight, () => [...bypass]], onDrawnEdit, { deep: true });
+watch([recipe, colorPoints, grading, masks, relight, () => [...bypass]], onDrawnEdit, { deep: true });
 // Strokes are frozen, so only the list's slots can change: tracking those,
 // not every point (as the deep watcher above would), is enough.
 watch(() => liquify.slice(), onDrawnEdit);
@@ -2378,6 +2386,7 @@ watch(() => bypass.has("transform"), () => { if (!isRestoring) scheduleCropRende
 watch(liquifyLive, () => scheduleWebGLDraw());
 // The overlay is a draw parameter, not an edit: redraw, no history.
 watch([maskPreview, selectedMask], () => scheduleWebGLDraw());
+watch([showColorReach, mixer.selectedId], () => { if (editTab.value === "color") scheduleWebGLDraw(); });
 watch(viewSettings, () => { scheduleWebGLDraw(); schedulePersist(); }, { deep: true });
 
 // Zoom/fit only move CSS pixels; the drawing buffer is rendered at the on-screen
@@ -2530,6 +2539,8 @@ watch(editTab, v => {
   void ensureRelightGeometry();
   if (relightView.value) scheduleWebGLDraw();
   if (v !== "effects") pickingFocus.value = false;
+  if (v !== "color") pickingColor.value = false;
+  if (showColorReach.value) scheduleWebGLDraw();
 });
 // Everything that reads the scene's geometry: the rig, depth masks, lens blur
 // and fog — plus the two tabs where it is about to be wanted.
@@ -3018,7 +3029,7 @@ const assistantTools: Record<string, AssistantTool> = {
   },
   // No role, like view_mask: a few points are not the result.
   sample: {
-    description: "The colour at points of the current render, display-encoded 0..255: for each point the mean r,g,b over a small disc, its luminance, and its chroma ((max-min)/255; 0 is a neutral grey). Use it to check a neutral for a colour cast (r, g and b come out equal once the white balance is right), to read a skin tone, or to see whether one spot clips. x,y are fractions of the picture view_image returns (0,0 is the top-left); `radius` is the disc's, as a fraction of the long edge (default 0.01).",
+    description: "The colour at points of the current render, display-encoded 0..255: for each point the mean r,g,b over a small disc, its luminance, its chroma ((max-min)/255; 0 is a neutral grey), and its Oklab hue in degrees, which is what set_edit's colorPoints take (null when neutral). Use it to check a neutral for a colour cast (r, g and b come out equal once the white balance is right), to read a skin tone, or to see whether one spot clips. x,y are fractions of the picture view_image returns (0,0 is the top-left); `radius` is the disc's, as a fraction of the long edge (default 0.01).",
     parameters: {
       type: "object",
       properties: {
@@ -3036,7 +3047,7 @@ const assistantTools: Record<string, AssistantTool> = {
     },
   },
   get_edit: {
-    description: "The current edit: every slider with its range and default, HSL, colour grading, tone curve, crop, masks, the Sony Creative Look / DRO when the shot renders through the Sony engine, denoise, and the image dimensions.",
+    description: "The current edit: every slider with its range and default, the colour mixer's points, colour grading, tone curve, crop, masks, the Sony Creative Look / DRO when the shot renders through the Sony engine, denoise, and the image dimensions.",
     parameters: { type: "object", properties: {} },
     run: async (_args, scope) => {
       const t = targetOf(scope);
@@ -3176,7 +3187,7 @@ function assistantSystemPrompt(): string {
     "",
     "Strength (Lightroom semantics): exposure ±0.3 EV is a visible step, ±1 EV dramatic. On -100..100 sliders ±10 is subtle, ±30 clear, ±60 strong, beyond that an effect. Temperature ±300 K subtle, ±1000 K obviously warm or cool; tint negative = green, positive = magenta. Start subtle-to-visible and go further only when compare shows too little.",
     "",
-    "Looks and styles live in colour grading, the tone curve and HSL, not in Basic. Cinematic: teal (hue −160..180) shadows with orange (25..35) highlights; film: warm shadows and cool highlights; faded: lift the curve's black point; punch: an S curve. Grading saturation 10–15 is subtle, 25–35 a clear look, above 50 a colour cast. Basic then sets the brightness and contrast the look sits on. Vignette (vig*) and grain (grain*) are finishing touches: vignette −15..−35 and grain 15–35 read as natural, more reads as an effect.",
+    "Looks and styles live in colour grading, the tone curve and the colour mixer (colorPoints), not in Basic. To change one colour, give it a colour point at its hue (sample reports it); a point on a neighbouring hue with no change protects that one, skin above all. Cinematic: teal (hue −160..180) shadows with orange (25..35) highlights; film: warm shadows and cool highlights; faded: lift the curve's black point; punch: an S curve. Grading saturation 10–15 is subtle, 25–35 a clear look, above 50 a colour cast. Basic then sets the brightness and contrast the look sits on. Vignette (vig*) and grain (grain*) are finishing touches: vignette −15..−35 and grain 15–35 read as natural, more reads as an effect.",
     "",
     "Global first, masks last: get the whole picture right before touching a region — exposure, then tone, white balance and the look. Most photos need no mask at all. Reach for one only when a specific region still reads wrong after the global balance and fixing it globally would visibly harm the rest (a sky still blown out, a face still in shadow, a distracting bright edge). Keep it to one or two masks per photo, with modest adjustments (exposure ±0.3–0.7 EV, other sliders within ±30) so the region still belongs to the frame. Pick the selection by what the region is: the AI presets for the main subject, the sky (grey skies included) and people; the depth presets (foreground, background) or a depth range for near versus far; luminance or colour ranges for tones and hues; linear and radial gradients for position. Components combine (e.g. people ∩ highlights = lit faces). Adjust values are deltas on top of the global sliders. view_mask a new selection before trusting it — AI and depth mattes need a moment to compute the first time and are empty until then.",
     "",
@@ -3780,7 +3791,7 @@ const WB_TRACK: Partial<Record<RecipeKey, string>> = {
 
 // Lightroom-style scroll-to-nudge: scrolling over the *selected* range slider
 // steps the value by one `step` (Shift ×10) instead of scrolling the panel.
-// Applied via event delegation on the settings rail so every slider — base, HSL,
+// Applied via event delegation on the settings rail so every slider — base, colour mixer,
 // grading, denoise, crop angle — gets it without per-input wiring.
 //
 // Hover alone must not be enough: the rail is a tall scrolling column of sliders,
@@ -3789,8 +3800,6 @@ const WB_TRACK: Partial<Record<RecipeKey, string>> = {
 // the slider has to hold focus (a click selects it), and ownership is decided
 // once per gesture — a scroll that starts on the panel keeps scrolling the panel
 // even as sliders slide beneath the pointer.
-const WHEEL_GESTURE_GAP_MS = 200;
-
 type WheelAdjustHandlers = {
   onWheel: (e: WheelEvent) => void;
   onPointerDown: (e: PointerEvent) => void;
@@ -3801,8 +3810,7 @@ const rangeUnder = (e: Event): HTMLInputElement | null =>
 
 const vWheelAdjust = {
   mounted(el: HTMLElement) {
-    let gestureEnd = 0;
-    let owner: HTMLInputElement | null = null;
+    const ownerOf = wheelOwner<HTMLInputElement>();
     // Selecting by click is the other half of the rule, so it lives here too —
     // and a mousedown does not focus a range input in Safari, so the UA cannot
     // be trusted to do it.
@@ -3810,8 +3818,7 @@ const vWheelAdjust = {
     const onWheel = (e: WheelEvent) => {
       const input = rangeUnder(e);
       const selected = !!input && !input.disabled && document.activeElement === input;
-      if (e.timeStamp > gestureEnd) owner = selected ? input : null;
-      gestureEnd = e.timeStamp + WHEEL_GESTURE_GAP_MS;
+      const owner = ownerOf(e, selected ? input : null);
       if (!owner || owner !== input) return; // let the rail scroll
       e.preventDefault();
       const step = Number(owner.step) || 1;
@@ -4141,6 +4148,12 @@ const vWheelAdjust = {
             <text class="relight-label" :x="h.x" :y="h.y + 3.5 * ofPerScreen" :font-size="10 * ofPerScreen">{{ i + 1 }}</text>
           </g>
         </svg>
+        <!-- Colour mixer picker (useColorPicker). -->
+        <svg v-show="editTab === 'color' && pickingColor && !cropMode && webglRenderer != null" ref="colorOverlayRef"
+          class="crop-overlay focus-overlay is-picking" :class="{ 'is-passthrough': spaceHeld }"
+          :style="{ transform: displayTransform, width: imageW + 'px', height: imageH + 'px' }"
+          :viewBox="colorViewBox" preserveAspectRatio="none"
+          @pointerdown="onColorDown" @pointermove="onColorHover" @pointerleave="onColorLeave" />
         <!-- Lens blur focus (useFocusPicker): the point shown while the
              Effects tab is open; while picking, a click on the image sets it. -->
         <svg v-show="editTab === 'effects' && !cropMode && webglRenderer != null && (pickingFocus || recipe.blurAmount > 0)" ref="focusOverlayRef"
@@ -4652,17 +4665,15 @@ const vWheelAdjust = {
             {{ t('panel.hsl') }}
             <span v-if="hslEdited" class="panel-dot" aria-hidden="true" />
           </span>
-          <button class="ghost ghost-icon" type="button" :disabled="!hslEdited" :title="t('common.reset')" :aria-label="t('common.reset')" @click="resetHsl"><JIcon :icon="IconReset" /></button>
+          <span class="mixer-tools">
+            <button class="ghost ghost-icon" :class="{ 'is-on': pickingColor }" type="button" :aria-pressed="pickingColor"
+              :title="t('mixer.pick')" :aria-label="t('mixer.pick')" @click="pickingColor = !pickingColor"><JIcon :icon="IconCursorCrosshair" /></button>
+            <button class="ghost ghost-icon" :class="{ 'is-on': showColorReach }" type="button" :aria-pressed="showColorReach"
+              :title="t('mixer.reach')" :aria-label="t('mixer.reach')" @click="showColorReach = !showColorReach"><JIcon :icon="IconContrast" /></button>
+            <button class="ghost ghost-icon" type="button" :disabled="!hslEdited" :title="t('common.reset')" :aria-label="t('common.reset')" @click="resetHsl"><JIcon :icon="IconReset" /></button>
+          </span>
         </header>
-        <div class="hsl-tabs">
-          <button :class="{ active: hslTab === 'hue' }" @click="hslTab = 'hue'">H</button>
-          <button :class="{ active: hslTab === 'sat' }" @click="hslTab = 'sat'">S</button>
-          <button :class="{ active: hslTab === 'lum' }" @click="hslTab = 'lum'">L</button>
-        </div>
-        <SliderRow v-for="(range, i) in HSL_RANGES" :key="range.key"
-          :model-value="hslValue(i)" @update:model-value="v => setHsl(i, v)"
-          :label="t(`hsl.${range.key}`)" :dot-color="range.color" row-class="hsl-row"
-          :min="-100" :max="100" show-modified />
+        <ColorRing :mixer="mixer" :samples="mixerSamples" @drag-end="flushPendingHistory()" />
       </section>
 
       <section class="panel" v-if="editTab === 'color' && activeSource" :class="{ 'is-off': isBypassed('grading') }">
@@ -4913,7 +4924,7 @@ const vWheelAdjust = {
               <div class="mask-comp-head">
                 <span class="mask-comp-type">{{ t(`mask.type.${c.type}`) }}</span>
                 <!-- The first component has nothing to combine with. -->
-                <div v-if="i > 0" class="hsl-tabs mask-ops">
+                <div v-if="i > 0" class="mask-ops">
                   <button v-for="op in MASK_OPS" :key="op" type="button" :class="{ active: c.op === op }"
                     :title="t(`mask.op.${op}`)" @click="c.op = op">{{ t(`mask.op.${op}`) }}</button>
                 </div>

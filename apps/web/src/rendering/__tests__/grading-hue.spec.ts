@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { gradingHsv, gradingHueToTurns, gradingHueDeg, gradingTint } from "../grading";
+import { gradingHsv, gradingHueToTurns, gradingTint } from "../grading";
+import { mod360 } from "../color-spaces";
 import { PROPHOTO_TO_SRGB, ppLuma } from "../color-spaces";
 import { srgbEncode } from "../curve";
 import { GRAD_RENORM_CAP } from "../passes";
@@ -23,7 +24,7 @@ describe("color grading hue: slider degrees → shader turns", () => {
   it("renders the hue its panel swatch shows", () => {
     for (const deg of [0, 60, 120, 180, -90]) {
       const rendered = rgbToHueDeg(gradingHsv(gradingHueToTurns(deg), 1));
-      expect(rendered).toBeCloseTo(gradingHueDeg(deg), 4);
+      expect(rendered).toBeCloseTo(mod360(deg), 4);
     }
   });
 

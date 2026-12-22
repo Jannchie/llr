@@ -4,6 +4,7 @@
 
 import type { LookTweaks } from "./api";
 import { DEFAULT_ASPECT } from "./composables/useCropEditor";
+import { COLOR_POINTS_MAX, storedColorPoints, type ColorPoint } from "./rendering/color-points";
 import { cloneCrop, defaultCrop, type CropState } from "./rendering/crop";
 import { defaultToneCurve, normalizeToneCurve, type ToneCurve } from "./rendering/curve";
 import { cloneErase, ERASE_MAX_STROKES, type EraseStroke } from "./rendering/erase";
@@ -107,7 +108,11 @@ export const DRO_AUTO = -1;
  */
 export type Snapshot = {
   recipe: Recipe;
-  hslHue: number[]; hslSat: number[]; hslLum: number[];
+  // The colour mixer's control points (rendering/color-points.ts). Before them
+  // it was eight fixed bands, -100..100 each: what older snapshots store, and
+  // what a build from then would read.
+  colorPoints?: ColorPoint[];
+  hslHue?: number[]; hslSat?: number[]; hslLum?: number[];
   grading: Grading;
   curve: ToneCurve;
   crop: CropState;
@@ -146,7 +151,7 @@ export type Snapshot = {
 };
 
 /** A snapshot with every field present and on today's scales. */
-export type NormalizedSnapshot = Required<Omit<Snapshot, "look" | "lookStyle" | "dro" | "droLevel">> & {
+export type NormalizedSnapshot = Required<Omit<Snapshot, "look" | "lookStyle" | "dro" | "droLevel" | "hslHue" | "hslSat" | "hslLum">> & {
   look: LookTweaks | null; lookStyle: string | null; dro: number | null; droLevel: number;
 };
 
@@ -160,9 +165,7 @@ function defaultProfile(name?: string): ProfileId {
 export function defaultSnapshot(name?: string): NormalizedSnapshot {
   return {
     recipe: defaultRecipe(),
-    hslHue: [0, 0, 0, 0, 0, 0, 0, 0],
-    hslSat: [0, 0, 0, 0, 0, 0, 0, 0],
-    hslLum: [0, 0, 0, 0, 0, 0, 0, 0],
+    colorPoints: [],
     grading: defaultGrading(),
     curve: defaultToneCurve(),
     crop: defaultCrop(),
@@ -213,12 +216,11 @@ export function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
  * reactive state without aliasing the stored copy.
  */
 export function normalizeSnapshot(stored: Snapshot): NormalizedSnapshot {
-  const hsl = (v: number[] | undefined) => Array.from({ length: 8 }, (_, i) => v?.[i] ?? 0);
   return {
     // Layered over the defaults: a snapshot stored before a recipe key existed
     // must get that key's default, not whatever the previous photo left there.
     recipe: { ...defaultRecipe(), ...stored.recipe },
-    hslHue: hsl(stored.hslHue), hslSat: hsl(stored.hslSat), hslLum: hsl(stored.hslLum),
+    colorPoints: storedColorPoints(stored) ?? [],
     grading: { ...defaultGrading(), ...stored.grading },
     curve: normalizeToneCurve(stored.curve ?? defaultToneCurve()),
     crop: stored.crop ? cloneCrop(stored.crop) : defaultCrop(),
@@ -251,7 +253,7 @@ export function normalizeSnapshot(stored: Snapshot): NormalizedSnapshot {
 //
 // The history is a list of whole snapshots, so a step is the difference
 // between two neighbours. Taking one out of the middle puts back each thing it
-// changed — a slider, an HSL band, a mask, a stroke — wherever the edit still
+// changed — a slider, a colour point, a mask, a stroke — wherever the edit still
 // holds what the step left there. What a later step changed again is that
 // step's now, and stays.
 
@@ -278,12 +280,6 @@ function byKey<T extends object>(parts: { [K in keyof T]?: Revert<T[K]> } = {}):
 }
 
 const unchanged = <T>(out: T[], cur: T[]): boolean => out.length === cur.length && out.every((v, i) => v === cur[i]);
-
-/** A fixed-length list, slot by slot (the HSL bands). */
-const bySlot = <T>(cur: T[], before: T[], after: T[]): T[] => {
-  const out = cur.map((v, i) => whole(v, before[i] as T, after[i] as T));
-  return unchanged(out, cur) ? cur : out;
-};
 
 /**
  * A list of things that can be told apart (`same`: by id, or by being the same
@@ -315,7 +311,7 @@ const sameId = (a: { id: string }, b: { id: string }): boolean => a.id === b.id;
 
 const revertParts = byKey<NormalizedSnapshot>({
   recipe: byKey(),
-  hslHue: bySlot, hslSat: bySlot, hslLum: bySlot,
+  colorPoints: byItem<ColorPoint>(sameId, COLOR_POINTS_MAX, byKey()),
   grading: byKey(),
   curve: byKey<ToneCurve>({ parametric: byKey() }),
   denoise: byKey(),
