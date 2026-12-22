@@ -114,7 +114,8 @@ of thousands costs one request per thumbnail, ever.
 by the view transform into a scene-referred and a display-referred half.
 Scene-referred: white balance (Bradford CAT), exposure,
 tonal model (PV2012-style) and clarity — the latter two over a blurred
-log-luminance mask — then dehaze, vibrance/saturation, HSL. The view transform
+log-luminance mask — then dehaze, vibrance/saturation, the colour mixer (control points
+on the Oklab hue circle, `color-points.ts`). The view transform
 (the camera profile's own tone curve) then takes the pixel display-referred, and the tone
 curves (as baked LUT textures) and color grading run *after* it, on [0,1], as
 does the final gamut map and sRGB/P3 encode. Uniform-only edits redraw in real

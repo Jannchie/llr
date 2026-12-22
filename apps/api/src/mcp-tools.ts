@@ -144,7 +144,7 @@ function toolSpecs(c: EditCore): McpToolSpec[] {
     },
     {
       name: "sample",
-      description: "The colour at points of the current render, display-encoded 0..255: for each point the mean r,g,b over a small disc, its luminance, and its chroma ((max-min)/255; 0 is a neutral grey). Use it to check a neutral for a colour cast, read a skin tone, or see whether one spot clips. x,y are fractions of the picture view_image returns (0,0 is the top-left); `radius` is the disc's, as a fraction of the long edge (default 0.01).",
+      description: "The colour at points of the current render, display-encoded 0..255: for each point the mean r,g,b over a small disc, its luminance, and its chroma ((max-min)/255; 0 is a neutral grey), and its Oklab hue in degrees, which is what set_edit's colorPoints take (null when neutral). Use it to check a neutral for a colour cast, read a skin tone, or see whether one spot clips. x,y are fractions of the picture view_image returns (0,0 is the top-left); `radius` is the disc's, as a fraction of the long edge (default 0.01).",
       inputSchema: obj({
         photo: PHOTO,
         points: { type: "array", minItems: 1, maxItems: 16, items: obj({ x: { type: "number", minimum: 0, maximum: 1 }, y: { type: "number", minimum: 0, maximum: 1 } }, ["x", "y"]) },
@@ -156,7 +156,7 @@ function toolSpecs(c: EditCore): McpToolSpec[] {
     // ── Editing ──
     {
       name: "get_edit",
-      description: "The photo's current edit: the image dimensions, then what differs from a fresh edit — slider values, HSL bands and grading in use, a tone curve, crop or lens-blur focus that is not the default, and the masks — plus the Sony Creative Look / DRO (when the shot renders through the Sony engine) and denoise in full. Slider ranges are set_edit's schema. `full: true` lists every field with its range and default instead.",
+      description: "The photo's current edit: the image dimensions, then what differs from a fresh edit — slider values, colour points and grading in use, a tone curve, crop or lens-blur focus that is not the default, and the masks — plus the Sony Creative Look / DRO (when the shot renders through the Sony engine) and denoise in full. Slider ranges are set_edit's schema. `full: true` lists every field with its range and default instead.",
       inputSchema: obj({ photo: PHOTO, full: { type: "boolean" } }), annotations: readOnly,
     },
     {

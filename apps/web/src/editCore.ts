@@ -8,10 +8,15 @@ import type { ColorProfileMeta, LinearMeta, LookTweakKey, LookTweaks } from "./a
 import { REGION_MIN } from "./assistantRegion";
 import { parseCameraMatch } from "./rendering/camera-match";
 import {
+  BAND_HUE_DEG, COLOR_POINTS_MAX, COLOR_POINT_RANGE, COLOR_POINT_WIDTH, newColorPoint, normalizeColorPoints, pointNear,
+  type ColorPoint,
+} from "./rendering/color-points";
+import {
   ASPECT_PRESETS, applyAspectRatio, constrainCrop, imageDims, resolveAspectRatio,
 } from "./rendering/crop";
 import { normalizeToneCurve } from "./rendering/curve";
 import { lensWarp, strokeToView, viewToStroke } from "./rendering/erase";
+import { HSL_CENTERS } from "./rendering/hsl-bands";
 import { mixLensTable, parseLensCorr, type LensCorr } from "./rendering/lens";
 import {
   AI_KINDS, MASK_COMPS, MASK_GROUPS, MASK_PRESETS, adjustIsZero, defaultAdjust, defaultComponent, presetGroup,
@@ -19,9 +24,9 @@ import {
 } from "./rendering/masks";
 import {
   DRO_AUTO, defaultDenoise, defaultRecipe, defaultSnapshot, eq, normalizeSnapshot,
-  type BypassKey, type DenoiseState, type GroupTitle, type NormalizedSnapshot, type Recipe, type RecipeKey, type Snapshot,
+  type BypassKey, type DenoiseState, type GroupTitle, type NormalizedSnapshot, type Recipe, type RecipeKey,
 } from "./snapshot";
-import { clamp } from "./ui";
+import { clamp, newId } from "./ui";
 
 // Labels are not stored: a slider's caption is always `slider.<key>` and a
 // group's is `panel.<title>`, so the catalog can't drift from the controls.
@@ -136,17 +141,9 @@ export function effectiveRecipeOf(r: Recipe, b: ReadonlySet<BypassKey>): Recipe 
   return out;
 }
 
-export const HSL_RANGES = [
-  { key: "red",     color: "#e04040" },
-  { key: "orange",  color: "#e08040" },
-  { key: "yellow",  color: "#c0b030" },
-  { key: "green",   color: "#40b040" },
-  { key: "aqua",    color: "#40a0a0" },
-  { key: "blue",    color: "#4060d0" },
-  { key: "purple",  color: "#8040c0" },
-  { key: "magenta", color: "#c04090" },
-] as const;
-
+const percent = ([lo, hi]: readonly [number, number]): [number, number] => [lo * 100, hi * 100];
+// The named colours the assistant may address, on the old bands' centres.
+const NAMED_HUES = ["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"] as const;
 
 export const MASK_TYPES: MaskType[] = ["luminance", "color", "linear", "radial", "depth", "brush", "ai"];
 export const MASK_OPS = ["add", "subtract", "intersect"] as const;
@@ -161,7 +158,6 @@ export const MASK_ADJUST_SLIDERS: { key: MaskSliderKey; min: number; max: number
   { key: "moire", min: 0, max: 100, step: 1 },
 ];
 
-export const newMaskId = () => Math.random().toString(36).slice(2, 8);
 export const deg = (rad: number) => Math.round((rad * 180) / Math.PI);
 export const rad = (d: number) => (d * Math.PI) / 180;
 // DRO's ceiling; matches the API's clampDroStrength.
@@ -217,7 +213,7 @@ export function describeSnapshot(s: NormalizedSnapshot, f: AssistantFrame): unkn
       const [x, y] = strokeToView(s.recipe.blurFocusX, s.recipe.blurFocusY, s.crop, frameLens(s, f));
       return { x: +x.toFixed(3), y: +y.toFixed(3) };
     })() : "centre",
-    hsl: Object.fromEntries(HSL_RANGES.map((r, i) => [r.key, { hue: s.hslHue[i], sat: s.hslSat[i], lum: s.hslLum[i] }])),
+    colorPoints: s.colorPoints.map(schemaPoint),
     grading: {
       ...Object.fromEntries(Object.entries(GRADING_NAMES).map(([name, p]) => [name, { hue: s.grading[`${p}H`], sat: s.grading[`${p}S`] }])),
       blend: s.grading.blend, balance: s.grading.balance,
@@ -244,6 +240,12 @@ export function describeSnapshot(s: NormalizedSnapshot, f: AssistantFrame): unkn
   };
 }
 
+
+// A colour point in set_edit's units: degrees and percent.
+const schemaPoint = (p: ColorPoint) => ({
+  hue: +p.hue.toFixed(1), shift: +p.dH.toFixed(1), sat: Math.round(p.dS * 100), lum: Math.round(p.dL * 100),
+  width: Math.round(p.width), tension: Math.round(p.tension * 100),
+});
 
 // A mask in set_edit's units: hues in degrees, radial feather 0..100.
 function schemaMask(g: MaskGroup): MaskGroup {
@@ -274,21 +276,19 @@ function maskLine(g: MaskGroup): string {
 
 /**
  * describeSnapshot with only what differs from a fresh edit of the photo: the
- * slider values that moved (their ranges are set_edit's schema), the HSL bands
- * and grading wheels in use, a curve, crop or lens-blur focus that is not the
+ * slider values that moved (their ranges are set_edit's schema), the colour
+ * points and grading wheels in use, a curve, crop or lens-blur focus that is not the
  * default, and the masks. The Sony look and denoise stay whole — their ranges
  * depend on the body. For a reader that has the schema and wants the state.
  */
 export function describeChanges(s: NormalizedSnapshot, f: AssistantFrame): unknown {
-  type Desc = Record<string, unknown> & { sliders: Record<string, { value: number }>; hsl: Record<string, unknown> };
+  type Desc = Record<string, unknown> & { sliders: Record<string, { value: number }> };
   const now = describeSnapshot(s, f) as Desc;
   const base = describeSnapshot(normalizeSnapshot(defaultSnapshot(f.name)), f) as Desc;
   const out: Record<string, unknown> = { image: now.image };
   out.sliders = Object.fromEntries(Object.entries(now.sliders)
     .filter(([k, v]) => v.value !== base.sliders[k]?.value).map(([k, v]) => [k, v.value]));
-  const hsl = Object.fromEntries(Object.entries(now.hsl).filter(([k, v]) => !eq(v, base.hsl[k])));
-  if (Object.keys(hsl).length) out.hsl = hsl;
-  for (const key of ["grading", "curve", "crop", "lensBlurFocus", "masks"] as const) if (!eq(now[key], base[key])) out[key] = now[key];
+  for (const key of ["colorPoints", "grading", "curve", "crop", "lensBlurFocus", "masks"] as const) if (!eq(now[key], base[key])) out[key] = now[key];
   out.look = now.look;
   out.denoise = now.denoise;
   return out;
@@ -296,10 +296,10 @@ export function describeChanges(s: NormalizedSnapshot, f: AssistantFrame): unkno
 
 // The edit as flat "path → value" pairs, so two snapshots diff line by line
 // (exposure 0 → 0.4) instead of the model re-reading the whole state.
-function flattenEdit(s: Snapshot, f?: AssistantFrame | null): Record<string, unknown> {
+function flattenEdit(s: NormalizedSnapshot, f?: AssistantFrame | null): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const sp of SLIDER_SPECS) out[sp.key] = s.recipe[sp.key];
-  HSL_RANGES.forEach((r, i) => { out[`hsl.${r.key}.hue`] = s.hslHue[i]; out[`hsl.${r.key}.sat`] = s.hslSat[i]; out[`hsl.${r.key}.lum`] = s.hslLum[i]; });
+  s.colorPoints.forEach((p, i) => { out[`colorPoints[${i}]`] = Object.entries(schemaPoint(p)).map(([k, v]) => `${k} ${v}`).join(" "); });
   for (const [name, p] of Object.entries(GRADING_NAMES)) { out[`grading.${name}.hue`] = s.grading[`${p}H`]; out[`grading.${name}.sat`] = s.grading[`${p}S`]; }
   out["grading.blend"] = s.grading.blend; out["grading.balance"] = s.grading.balance;
   for (const k of ["highlights", "lights", "darks", "shadows"] as const) out[`curve.parametric.${k}`] = s.curve.parametric[k];
@@ -316,7 +316,7 @@ function flattenEdit(s: Snapshot, f?: AssistantFrame | null): Record<string, unk
   return out;
 }
 /** What differs between two edits of photo `f`, as {path: {from, to}}. */
-export function diffEdit(before: Snapshot, after: Snapshot, f?: AssistantFrame | null): Record<string, { from: unknown; to: unknown }> {
+export function diffEdit(before: NormalizedSnapshot, after: NormalizedSnapshot, f?: AssistantFrame | null): Record<string, { from: unknown; to: unknown }> {
   const a = flattenEdit(before, f), b = flattenEdit(after, f);
   const changed: Record<string, { from: unknown; to: unknown }> = {};
   // A mask added or removed is a key only one side has: null on the other.
@@ -347,7 +347,17 @@ export const SET_EDIT_SCHEMA = {
       type: "object", description: "Where lens blur focuses, in fractions of the oriented, uncropped image (x right, y down); null-like values are ignored.",
       properties: { x: num(0, 1), y: num(0, 1) },
     },
-    hsl: { type: "object", description: "Per-colour HSL, each band {hue,sat,lum} in -100..100", properties: Object.fromEntries(HSL_RANGES.map(r => [r.key, HSL_BAND_SCHEMA])) },
+    colorPoints: {
+      type: "array", description: `Colour mixer: control points on the Oklab hue circle, at most ${COLOR_POINTS_MAX}. Replaces the whole list ([] clears). Each changes the colours around its source hue; colours no point reaches stay as they are, and a point's reach stops at the next point, so one with no change protects its colour. Oklab hues: 29 red, 53 orange, 110 yellow, 143 green, 195 aqua, 264 blue, 294 purple, 328 magenta; skin is about 55. sample reports the hue of a spot.`,
+      items: { type: "object", properties: {
+        hue: num(0, 360, "source hue, Oklab degrees"),
+        shift: num(...COLOR_POINT_RANGE.dH, "degrees to turn it: positive goes red → yellow → green → blue. ±10 is clear, ±25 strong"),
+        sat: num(...percent(COLOR_POINT_RANGE.dS), "percent; -100 = grey, 100 = twice the chroma"), lum: num(...percent(COLOR_POINT_RANGE.dL)),
+        width: num(...COLOR_POINT_RANGE.width, `reach to each side in degrees (default ${COLOR_POINT_WIDTH}); wider keeps gradients smooth under a large shift`),
+        tension: num(...percent(COLOR_POINT_RANGE.tension), "falloff: negative keeps to the exact hue, positive holds full strength across the reach"),
+      }, required: ["hue"] },
+    },
+    hsl: { type: "object", description: "Shorthand for colour points at the named colours, each {hue,sat,lum} in -100..100 (hue 100 = 29° of shift). Adds to or adjusts the current points.", properties: Object.fromEntries(NAMED_HUES.map(k => [k, HSL_BAND_SCHEMA])) },
     grading: { type: "object", description: "Colour grading (split toning): a tint per tonal band. blend 0..100 = how far the shadow and highlight tints overlap into the midtones; balance -100..100 shifts the crossover towards shadows (negative) or highlights (positive).", properties: { shadows: GRADING_BAND_SCHEMA, midtones: GRADING_BAND_SCHEMA, highlights: GRADING_BAND_SCHEMA, blend: num(0, 100), balance: num(-100, 100) } },
     curve: {
       type: "object", description: "Tone curve: parametric regions and/or point curves (each channel replaces the whole curve)",
@@ -428,7 +438,7 @@ export function assistantEditOf(cur: NormalizedSnapshot, args: any, f: Assistant
   if (args.reset) {
     const d = defaultSnapshot(f.name);
     Object.assign(s, {
-      recipe: d.recipe, hslHue: d.hslHue, hslSat: d.hslSat, hslLum: d.hslLum, grading: d.grading, curve: d.curve,
+      recipe: d.recipe, colorPoints: d.colorPoints, grading: d.grading, curve: d.curve,
       masks: [], erase: [], liquify: [], relight: d.relight,
       crop: d.crop, aspect: "free",
       look: null, lookStyle: null, dro: null, droLevel: DRO_AUTO,
@@ -440,12 +450,27 @@ export function assistantEditOf(cur: NormalizedSnapshot, args: any, f: Assistant
     const [u, v] = viewToStroke(clamp(args.lensBlurFocus.x, 0, 1), clamp(args.lensBlurFocus.y, 0, 1), s.crop, frameLens(s, f));
     s.recipe.blurFocusX = clamp(u, 0, 1); s.recipe.blurFocusY = clamp(v, 0, 1);
   }
-  HSL_RANGES.forEach((r, i) => {
-    const band = args.hsl?.[r.key];
+  if (Array.isArray(args.colorPoints)) {
+    const pct = (v: unknown) => typeof v === "number" ? v / 100 : undefined;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    s.colorPoints = normalizeColorPoints(args.colorPoints.map((p: any) => ({
+      // A point left where it was is the same point, so its history step can be taken back alone.
+      id: pointNear(s.colorPoints, p?.hue, 0.1)?.id ?? newId(),
+      hue: p?.hue, dH: p?.shift, dS: pct(p?.sat), dL: pct(p?.lum), width: p?.width, tension: pct(p?.tension),
+    })));
+  }
+  NAMED_HUES.forEach((name, i) => {
+    const band = args.hsl?.[name];
     if (!band) return;
-    s.hslHue[i] = numOr(band.hue, s.hslHue[i], -100, 100);
-    s.hslSat[i] = numOr(band.sat, s.hslSat[i], -100, 100);
-    s.hslLum[i] = numOr(band.lum, s.hslLum[i], -100, 100);
+    const hue = HSL_CENTERS[i]! * 180 / Math.PI;
+    let p = pointNear(s.colorPoints, hue);
+    if (!p) {
+      if (s.colorPoints.length >= COLOR_POINTS_MAX) return;
+      s.colorPoints.push(p = newColorPoint(hue));
+    }
+    p.dH = numOr(band.hue, p.dH / BAND_HUE_DEG * 100, -100, 100) / 100 * BAND_HUE_DEG;
+    p.dS = numOr(band.sat, p.dS * 100, ...percent(COLOR_POINT_RANGE.dS)) / 100;
+    p.dL = numOr(band.lum, p.dL * 100, ...percent(COLOR_POINT_RANGE.dL)) / 100;
   });
   if (args.grading) {
     for (const [name, p] of Object.entries(GRADING_NAMES)) {
@@ -492,7 +517,7 @@ export function assistantEditOf(cur: NormalizedSnapshot, args: any, f: Assistant
   if (Array.isArray(args.masks)) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     s.masks = args.masks.slice(0, MASK_GROUPS).flatMap((m: any) => {
-      const id = newMaskId();
+      const id = newId();
       const g: MaskGroup = m?.preset in MASK_PRESETS
         ? presetGroup(m.preset as MaskPresetName, id)
         : { id, enabled: true, invert: false, components: [], adjust: defaultAdjust() };

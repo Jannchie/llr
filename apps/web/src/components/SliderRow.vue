@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import { clamp } from "../ui";
 
 // One labelled range + number pair. Covers every slider row in the settings
-// rail (recipe, HSL, grading, denoise, parametric curve, crop angle) so the
+// rail (recipe, colour mixer, grading, denoise, parametric curve, crop angle) so the
 // double-click-to-reset / track-fill / modified-state behaviour stays uniform.
 // Two tiers: the label and the value on a line, the range under them across
 // the full width of the rail.
@@ -15,8 +15,7 @@ const props = withDefaults(defineProps<{
   max: number;
   step?: number;
   resetValue?: number;      // double-click target
-  rowClass?: string;        // variant on top of .slider: "grading-row" | "hsl-row"
-  dotColor?: string;        // colour swatch before the label, and the fill's colour (HSL rows)
+  rowClass?: string;        // variant on top of .slider: "grading-row"
   track?: string;           // custom track gradient (white balance axes)
   showModified?: boolean;   // paint is-modified when off the reset value
   inputId?: string;
@@ -85,10 +84,8 @@ async function onCommit(e: Event): Promise<void> {
 </script>
 
 <template>
-  <div :class="['slider', rowClass, { 'is-modified': showModified && modelValue !== resetValue }]"
-    :style="dotColor ? { '--fill': dotColor } : undefined">
+  <div :class="['slider', rowClass, { 'is-modified': showModified && modelValue !== resetValue }]">
     <div class="slider-head">
-      <span v-if="dotColor" class="hsl-dot" :style="{ background: dotColor }" />
       <label :for="inputId">{{ label }}</label>
       <input class="slider-number" type="number" :min="min" :max="max" :step="step"
         :value="modelValue" :aria-label="label"

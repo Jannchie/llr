@@ -22,6 +22,7 @@ import {
 } from "./spica-tables";
 import { LENS_IDENTITY, LENS_KNOTS, lensCaFillScale, lensFillScale } from "./lens";
 import { LiquifyBuilder, type LiquifyStroke } from "./liquify";
+import { colorPointsActive, packColorPoints, type ColorPoint } from "./color-points";
 import { computeWbMatrix, halfToFloat, ppLuma } from "./color-spaces";
 import { LUT_SIZE, buildToneCurveLUT, defaultToneCurve } from "./curve";
 import { LOG2_MID } from "./tonal-model";
@@ -37,8 +38,9 @@ export interface EditParams {
   temperature: number; tint: number;
   highlights: number; shadows: number;
   vibrance: number; clarity: number; dehaze: number;
-  // HSL (8 ranges, each [-1, 1])
-  hslH: number[]; hslS: number[]; hslL: number[];
+  // Colour mixer: its control points, and the index of the one whose reach is
+  // shown (a view, never on an export; -1 = none).
+  colorPoints: readonly ColorPoint[]; colorReach?: number;
   // Color Grading: per-wheel linear-ProPhoto tint multipliers built by
   // grading.ts gradingTint() ([1,1,1] = identity); blend [0,1], balance [-1,1].
   gradShTint: [number, number, number];
@@ -100,7 +102,6 @@ export interface EditParams {
   grainAmount?: number; grainSize?: number; grainRough?: number;
 }
 
-const HSL_ZERO = [0, 0, 0, 0, 0, 0, 0, 0];
 
 /**
  * Scene-linear RGB payload for uploadImage: float32, or IEEE half floats
@@ -531,7 +532,7 @@ export const DEFAULT_PARAMS: EditParams = {
   temperature: 6500, tint: 0,
   highlights: 0, shadows: 0,
   vibrance: 1, clarity: 0, dehaze: 0,
-  hslH: [...HSL_ZERO], hslS: [...HSL_ZERO], hslL: [...HSL_ZERO],
+  colorPoints: [],
   gradShTint: [1, 1, 1], gradMdTint: [1, 1, 1], gradHlTint: [1, 1, 1],
   gradBlend: 0, gradBalance: 0,
   displayGamut: 0,
@@ -3089,7 +3090,7 @@ export class PipelineRenderer {
     s("u_clarity", p.clarity / 100);
     s("u_dehaze", p.dehaze / 100);
     // Activity flags let the shader skip its two costliest blocks (luma region/
-    // contrast and the Oklab HSL mixer) when they are at their identity defaults.
+    // contrast and the Oklab colour mixer) when they are at their identity defaults.
     // Whites is display-referred on both halves now (baked into the curve LUT),
     // so it no longer engages the shader's tonal block at all.
     // Masks. The block is uploaded only as far as it is filled; with no
@@ -3109,11 +3110,7 @@ export class PipelineRenderer {
     // A mask that moves Highlights/Shadows engages the region block like the
     // global sliders do; the global test alone would leave it skipped.
     const tonalActive = p.highlights !== 0 || p.shadows !== 0 || (maskUse & MASK_USE.tonal) !== 0;
-    const hslActive = (p.hslH?.some((v) => v !== 0) ?? false)
-      || (p.hslS?.some((v) => v !== 0) ?? false)
-      || (p.hslL?.some((v) => v !== 0) ?? false);
     i("u_tonalActive", tonalActive ? 1 : 0);
-    i("u_hslActive", hslActive ? 1 : 0);
     // The blurred log-luma mask is static per image; exposure reaches it as an
     // additive log2 shift (the shoulder is ignored, which only makes the mask
     // read slightly bright inside compressed highlights, softening a soft
@@ -3148,11 +3145,15 @@ export class PipelineRenderer {
         if (cl && p.relightCol) gl.uniform4fv(cl, p.relightCol.subarray(4 * k, 4 * k + 4));
       }
     }
-    // HSL
-    for (let band = 0; band < 8; band++) {
-      s(`u_hsl_h[${band}]`, p.hslH?.[band] ?? 0);
-      s(`u_hsl_s[${band}]`, p.hslS?.[band] ?? 0);
-      s(`u_hsl_l[${band}]`, p.hslL?.[band] ?? 0);
+    // Colour mixer
+    const reach = p.colorReach ?? -1;
+    const mixer = reach >= 0 || colorPointsActive(p.colorPoints) ? packColorPoints(p.colorPoints) : null;
+    i("u_cpCount", mixer?.count ?? 0);
+    i("u_cpReach", reach);
+    if (mixer) {
+      const a = this.uniforms["u_cpA[0]"], b = this.uniforms["u_cpB[0]"];
+      if (a) gl.uniform4fv(a, mixer.a);
+      if (b) gl.uniform4fv(b, mixer.b);
     }
     // Color Grading
     const v3 = (n: string, v: readonly [number, number, number]) => {

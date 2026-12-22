@@ -89,22 +89,37 @@ export function useRelightEditor(opts: {
   return { overlayRef, viewBox, handles, onHandleDown, onPointerDown, onPointerMove, onPointerUp };
 }
 
-// One point on the image in source-norm, shown as a marker and, while
-// `picking`, set by a click — the lens blur's focus.
-export function useFocusPicker(opts: {
-  crop: CropState;
-  srcW: Ref<number>;
-  srcH: Ref<number>;
-  picking: Ref<boolean>;
-  focus: () => [number, number];
-  lens: () => LensWarp;
-  onPick: (u: number, v: number) => void;
-}) {
-  const { crop, srcW, srcH } = opts;
+// An svg laid over the image in output-frame units, and the way back from a
+// pointer on it to the decode's own source-norm frame.
+type OverlayFrame = { crop: CropState; srcW: Ref<number>; srcH: Ref<number>; lens: () => LensWarp };
+export function useImageOverlay({ crop, srcW, srcH, lens }: OverlayFrame) {
   const overlayRef = ref<SVGSVGElement | null>(null);
   const dims = (): [number, number] => imageDims(srcW.value, srcH.value, crop.orientation);
   const viewRect = computed(() => { const [iw, ih] = dims(); return cropOutputRect(crop, iw, ih); });
   const viewBox = computed(() => { const r = viewRect.value; return `${r.x} ${r.y} ${r.w} ${r.h}`; });
+  /** The source-frame point (0..1, y down) under the pointer; null outside the photo. */
+  function sourcePoint(e: PointerEvent): [number, number] | null {
+    const svg = overlayRef.value, r = viewRect.value;
+    if (!svg) return null;
+    const b = svg.getBoundingClientRect();
+    const ox = r.x + ((e.clientX - b.left) / b.width) * r.w, oy = r.y + ((e.clientY - b.top) / b.height) * r.h;
+    const [iw, ih] = dims();
+    const [x, y] = outFrameToImagePx(crop, iw, ih, ox, oy);
+    const [u, v] = viewToStroke(x / iw, y / ih, crop, lens());
+    return u >= 0 && u <= 1 && v >= 0 && v <= 1 ? [u, v] : null;
+  }
+  return { overlayRef, viewBox, dims, sourcePoint };
+}
+
+// One point on the image in source-norm, shown as a marker and, while
+// `picking`, set by a click — the lens blur's focus.
+export function useFocusPicker(opts: OverlayFrame & {
+  picking: Ref<boolean>;
+  focus: () => [number, number];
+  onPick: (u: number, v: number) => void;
+}) {
+  const { crop, srcW } = opts;
+  const { overlayRef, viewBox, dims, sourcePoint } = useImageOverlay(opts);
   const marker = computed(() => {
     if (!srcW.value) return null;
     const [iw, ih] = dims();
@@ -116,14 +131,8 @@ export function useFocusPicker(opts: {
   function onPointerDown(e: PointerEvent): void {
     if (e.button !== 0 || !opts.picking.value) return;
     e.preventDefault();
-    const svg = overlayRef.value, r = viewRect.value;
-    if (!svg) return;
-    const b = svg.getBoundingClientRect();
-    const ox = r.x + ((e.clientX - b.left) / b.width) * r.w, oy = r.y + ((e.clientY - b.top) / b.height) * r.h;
-    const [iw, ih] = dims();
-    const [x, y] = outFrameToImagePx(crop, iw, ih, ox, oy);
-    const [u, v] = viewToStroke(x / iw, y / ih, crop, opts.lens());
-    if (u >= 0 && u <= 1 && v >= 0 && v <= 1) opts.onPick(u, v);
+    const at = sourcePoint(e);
+    if (at) opts.onPick(...at);
   }
   return { overlayRef, viewBox, marker, onPointerDown };
 }

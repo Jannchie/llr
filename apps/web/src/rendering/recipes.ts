@@ -1,3 +1,5 @@
+import { newId } from "../ui";
+import { storedColorPoints, type StoredColor } from "./color-points";
 import type { MaskGroup } from "./masks";
 
 /**
@@ -39,7 +41,7 @@ const SLIDER_SECTION: Record<string, RecipeSection> = {
 
 // The snapshot fields (beyond the sliders) each section carries.
 const SECTION_FIELDS: Partial<Record<RecipeSection, readonly string[]>> = {
-  hsl: ["hslHue", "hslSat", "hslLum"],
+  hsl: ["colorPoints"],
   grading: ["grading"],
   curve: ["curve"],
   detail: ["denoise"],
@@ -83,10 +85,16 @@ export function applyRecipe<S extends Editable>(s: S, r: RecipeData): S {
   const out = { ...s, recipe: { ...(s.recipe ?? {}), ...r.recipe } } as S;
   for (const [k, v] of Object.entries(clone(r.fields))) (out as Record<string, unknown>)[k] = v;
   if (on.has("masks")) {
-    const fresh = clone(r.masks).map(g => ({ ...g, id: Math.random().toString(36).slice(2, 8) }));
+    const fresh = clone(r.masks).map(g => ({ ...g, id: newId() }));
     (out as Editable).masks = [...(s.masks ?? []).filter(isPositional), ...fresh];
   }
   return out;
+}
+
+// A recipe stored before the mixer had points carries its bands.
+function withColorPoints<T extends Record<string, unknown>>({ hslHue, hslSat, hslLum, ...rest }: T & StoredColor): Record<string, unknown> {
+  const points = storedColorPoints({ hslHue, hslSat, hslLum, ...rest });
+  return points ? { ...rest, colorPoints: points } : rest;
 }
 
 // Before sections existed a recipe was the whole slider set plus HSL, grading,
@@ -95,12 +103,12 @@ function upgrade(o: Record<string, unknown>): RecipeData | null {
   if (o.v === 2 && Array.isArray(o.sections) && o.recipe && typeof o.recipe === "object") {
     return {
       v: 2, sections: (o.sections as string[]).filter((x): x is RecipeSection => (RECIPE_SECTIONS as readonly string[]).includes(x)),
-      recipe: o.recipe as Record<string, number>, fields: (o.fields as Record<string, unknown>) ?? {},
+      recipe: o.recipe as Record<string, number>, fields: withColorPoints((o.fields as Record<string, unknown>) ?? {}),
       masks: Array.isArray(o.masks) ? o.masks as MaskGroup[] : [],
     };
   }
   if (!o.recipe || typeof o.recipe !== "object") return null;
-  const legacy = { ...o, recipe: o.recipe as Record<string, number>, masks: Array.isArray(o.masks) ? o.masks as MaskGroup[] : [] };
+  const legacy = { ...withColorPoints(o), recipe: o.recipe as Record<string, number>, masks: Array.isArray(o.masks) ? o.masks as MaskGroup[] : [] };
   return extractRecipe(legacy, ["tone", "presence", "color", "detail", "lens", "hsl", "grading", "curve", "masks"]);
 }
 

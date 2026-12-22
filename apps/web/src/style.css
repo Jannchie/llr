@@ -939,7 +939,7 @@ input[type="range"] {
   --range-b: max(var(--range-p), var(--range-o));
   left: calc(var(--knob) / 2 + var(--range-a) * (100% - var(--knob)));
   width: calc((var(--range-b) - var(--range-a)) * (100% - var(--knob)));
-  background: var(--fill, var(--accent));
+  background: var(--accent);
 }
 
 .range-mark {
@@ -1412,13 +1412,13 @@ input[type="range"]:focus::-moz-range-thumb {
 }
 
 /* ---------- Segmented control ----------
-   Every either/or strip — the view switch, HSL H/S/L, the curve channels, DRO,
+   Every either/or strip — the view switch, the curve channels, DRO,
    the mask op — shares one look: a rounded hairline box of mono caps, the
    picked cell a rounded step up whose label takes the accent (or, on the curve
    channels, the channel's own colour). */
 
 .view-switch,
-.hsl-tabs,
+.mask-ops,
 .curve-tabs,
 .dro-modes {
   display: flex;
@@ -1429,7 +1429,7 @@ input[type="range"]:focus::-moz-range-thumb {
 }
 
 .view-tab,
-.hsl-tabs button,
+.mask-ops button,
 .curve-tab,
 .dro-mode {
   font-family: var(--font-mono);
@@ -1444,35 +1444,18 @@ input[type="range"]:focus::-moz-range-thumb {
 }
 
 .view-tab:hover:not(:disabled),
-.hsl-tabs button:hover,
+.mask-ops button:hover,
 .curve-tab:hover,
 .dro-mode:hover {
   color: var(--text);
 }
 
 .view-tab.is-on,
-.hsl-tabs button.active,
+.mask-ops button.active,
 .curve-tab.active,
 .dro-mode.on {
   color: var(--seg-mark, var(--accent));
   background: var(--segment-on);
-}
-
-.hsl-tabs {
-  margin-bottom: 6px;
-}
-
-.hsl-tabs button {
-  flex: 1;
-  padding: 2px 0;
-}
-
-.hsl-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-pill);
-  flex-shrink: 0;
-  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12) inset;
 }
 
 /* ---------- Color Grading ---------- */
@@ -3886,3 +3869,7 @@ button.ghost.is-on { color: var(--accent); border-color: var(--accent); }
 .erase-progress::-webkit-progress-value { background: var(--accent); }
 .erase-progress::-moz-progress-bar { background: var(--accent); }
 .mask-handle-rotate { fill: var(--accent); stroke: #fff; }
+
+.mixer-tools { display: inline-flex; gap: 4px; }
+.mixer-tools .ghost:not(.is-on, :disabled) { color: var(--text-dim); }
+.mixer-tools .ghost.is-on { background: var(--accent-soft); }

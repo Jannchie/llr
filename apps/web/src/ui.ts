@@ -91,3 +91,21 @@ export const IMPORT_ACCEPT = IMPORT_FORMATS.flatMap(f => f.ext.map(e => `.${e}`)
 
 /** The format line under the dropzone. */
 export const IMPORT_FORMAT_HINT = IMPORT_FORMATS.map(f => f.label).join(" · ");
+
+/** A short id for a mask, a point, a stroke: unique within one edit. */
+export const newId = (): string => Math.random().toString(36).slice(2, 8);
+
+/**
+ * Who a wheel gesture belongs to: whatever could take it when it began, and no
+ * one else until it ends, so a scroll that starts on a panel does not turn into
+ * an edit when a control slides under the pointer.
+ */
+export function wheelOwner<T>(): (e: WheelEvent, candidate: T | null) => T | null {
+  const GAP_MS = 200;
+  let end = 0, owner: T | null = null;
+  return (e, candidate) => {
+    if (e.timeStamp > end) owner = candidate;
+    end = e.timeStamp + GAP_MS;
+    return owner;
+  };
+}

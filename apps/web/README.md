@@ -8,7 +8,7 @@ fused single-pass shader over the worker's scene-linear data.
 
 - `src/rendering/` — the pipeline: `pipeline-renderer.ts` (WebGL orchestration,
   GPU histogram, read-back), `passes.ts` (GLSL), `tonal-model.ts` /
-  `color-spaces.ts` / `curve.ts` / `hsl-bands.ts` (the math, mirrored into the
+  `color-spaces.ts` / `curve.ts` / `hsl-bands.ts` / `color-points.ts` (the math, mirrored into the
   shader and unit-tested), `crop.ts`, `histogram.ts`.
 - `src/composables/` — editing mechanics: library/persistence, undo history,
   viewport pan/zoom, crop editor, tone-curve editor, histogram overlay, export.

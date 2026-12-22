@@ -4,6 +4,8 @@
 // it — the cropped, oriented output, origin top-left — so a position it reads
 // off one picture is the position it asks about in the next.
 
+import { hueOf, sampleOf } from "./rendering/color-samples";
+import { SRGB_TO_PROPHOTO, mulMat3, srgbDecode } from "./rendering/color-spaces";
 import { lumaBin } from "./rendering/histogram";
 import type { ViewWindow } from "./rendering/pipeline-renderer";
 import { clamp } from "./ui";
@@ -53,13 +55,19 @@ export function regionPixels(r: Region, width: number, height: number): ViewWind
   };
 }
 
-export type PointSample = { x: number; y: number; rgb: [number, number, number]; luminance: number; chroma: number };
+function srgbHue(rgb: [number, number, number]): number | null {
+  const hue = hueOf(sampleOf(mulMat3(SRGB_TO_PROPHOTO, rgb.map(v => srgbDecode(v / 255)) as [number, number, number])));
+  return hue === null ? null : Math.round(hue);
+}
+
+export type PointSample = { x: number; y: number; rgb: [number, number, number]; luminance: number; chroma: number; hue: number | null };
 
 /**
  * The colour at each point of a top-down RGBA frame: the mean over a disc of
  * `radius` (a fraction of the long edge; at least the one pixel under the
  * point), its luminance on the histogram's weights, and its chroma as
- * (max-min)/255 — 0 is a neutral grey, the same scale `measure` reports.
+ * (max-min)/255 — 0 is a neutral grey, the same scale `measure` reports. `hue`
+ * is its Oklab hue in degrees, the colour mixer's axis; null when it is neutral.
  */
 export function samplePoints(
   rgba: Uint8ClampedArray | Uint8Array, w: number, h: number,
@@ -81,6 +89,7 @@ export function samplePoints(
       x: p.x, y: p.y, rgb,
       luminance: lumaBin(r / n, g / n, b / n),
       chroma: Math.round(((Math.max(...rgb) - Math.min(...rgb)) / 255) * 100) / 100,
+      hue: srgbHue(rgb),
     };
   });
 }

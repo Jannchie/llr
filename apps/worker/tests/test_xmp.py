@@ -12,6 +12,7 @@ from llr_worker.cli import (
     XMP_EXT_HEADER,
     XMP_STD_HEADER,
     build_extended_xmp,
+    build_llr_attrs,
     build_xmp_segments,
     embed_xmp_app1,
 )
@@ -86,6 +87,16 @@ def edited_settings() -> dict:
 
 
 SMALL_SETTINGS = edited_settings()
+
+
+def test_colour_points_are_listed() -> None:
+    settings = edited_settings()
+    settings["colorPoints"] = [
+        {"id": "a", "hue": 142.51, "dH": -12, "dS": 0.4, "dL": -0.25, "width": 40, "tension": 0.5},
+    ]
+    attrs = build_llr_attrs(settings)
+    assert attrs["llr:ColorPoints"] == "142.5,-12,40,-25,40,50"
+    assert "llr:ColorPoints" not in build_llr_attrs(edited_settings())
 
 
 def huge_settings() -> dict:

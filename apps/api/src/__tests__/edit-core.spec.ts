@@ -41,7 +41,7 @@ describe("edits changed on the server", () => {
     const { snapshot, frame } = await service.read(photo);
     const d = c.describeChanges(snapshot, frame) as Record<string, unknown> & { image: { orientedWidth: number; orientedHeight: number } };
     expect(d.sliders).toEqual({ exposure: 0.6 });
-    expect(d.hsl).toEqual({ green: { hue: 0, sat: 8, lum: 0 } });
+    expect(d.colorPoints).toEqual([{ hue: 142.5, shift: 0, sat: 8, lum: 0, width: 40, tension: 0 }]);
     expect(d).not.toHaveProperty("curve");
     expect(d).not.toHaveProperty("masks");
     // At full size, not the probe's.

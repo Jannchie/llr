@@ -120,6 +120,20 @@ export function matMul3(a: Mat3, b: Mat3): Mat3 {
 }
 
 /** Row-major matrix inverse (adjugate / determinant). */
+/** An angle in degrees on the circle, 0..360. */
+export const mod360 = (h: number): number => ((h % 360) + 360) % 360;
+
+type Vec3 = [number, number, number];
+/** Linear ProPhoto -> Oklab, and back: the GLSL functions of the same names. */
+export function proPhotoToOklab(c: Vec3): Vec3 {
+  const lms = mulMat3(PROPHOTO_LINEAR_TO_LMS, [Math.max(c[0], 0), Math.max(c[1], 0), Math.max(c[2], 0)]);
+  return mulMat3(OKLAB_M2, [Math.cbrt(lms[0]), Math.cbrt(lms[1]), Math.cbrt(lms[2])]);
+}
+export function oklabToProPhoto(lab: Vec3): Vec3 {
+  const l = mulMat3(OKLAB_M2_INV, lab);
+  return mulMat3(LMS_TO_PROPHOTO_LINEAR, [l[0] ** 3, l[1] ** 3, l[2] ** 3]);
+}
+
 export function mat3Inverse(m: Mat3): Mat3 {
   const [[a, b, c], [d, e, f], [g, h, i]] = m;
   const A = e * i - f * h, B = c * h - b * i, C = b * f - c * e;
